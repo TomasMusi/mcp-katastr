@@ -13,8 +13,10 @@ const POLE_PARCELA = 'id,cisloparcely,druhcislovanikod,katastralniuzemi,vymerapa
 const POLE_STAVBA = 'kod,isknbudovaid,cisladomovni,identifikacniparcela,zastavenaplocha,podlahovaplocha,obestavenyprostor,pocetpodlazi,pocetbytu,dokonceni';
 
 // RÚIAN se mění nejvýš denně; nad jednou parcelou se obvykle volá víc nástrojů za sebou.
-const cache = new Cache(500, 10 * 60 * 1000);
-export const clearCache = () => cache.clear();
+const PLATNOST = 10 * 60 * 1000;
+const cache = new Cache(1000, PLATNOST);
+const mapy = new Cache(30, PLATNOST); // obrázky mají až 100 kB
+export const clearCache = () => { cache.clear(); mapy.clear(); };
 
 const DRUH_POZEMKU = {
   2: 'orná půda', 3: 'chmelnice', 4: 'vinice', 5: 'zahrada', 6: 'ovocný sad', 7: 'trvalý travní porost',
@@ -29,9 +31,14 @@ export const UZEMNI_VRSTVY = {
 export const sqlText = (s) => `'${String(s).replaceAll("'", "''")}'`;
 const bezDiakritiky = (s) => s.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
 
-async function call(url, params) {
+function call(url, params) {
+  const body = new URLSearchParams({ f: 'json', ...params }).toString();
+  return cache.load(`${url}?${body}`, () => posli(url, body));
+}
+
+async function posli(url, body) {
   // POST: polygon jako parametr by se do URL nemusel vejít.
-  const res = await fetchRetry(url, { method: 'POST', body: new URLSearchParams({ f: 'json', ...params }) });
+  const res = await fetchRetry(url, { method: 'POST', body, headers: { 'Content-Type': 'application/x-www-form-urlencoded' } });
   const data = await readJson(res, 'RÚIAN');
   // ArcGIS hlásí chyby v těle odpovědi se stavem 200.
   if (data.error) throw new ToolError(`RÚIAN odmítl dotaz: ${data.error.message} (${data.error.code})`);
@@ -115,6 +122,9 @@ export async function najdiKu(nazev, limit) {
     where: `UPPER(nazev) LIKE UPPER(${sqlText(`${vzor}%`)})`, outFields: 'kod,nazev,obec,existujedigitalnimapa', orderByFields: 'nazev',
   });
   const cil = bezDiakritiky(zacatek);
+  // Názvy všech obcí se stáhnou jednou a souběžně, další hledání už na ně nečeká.
+  const obce = query(L.obec, { where: '1=1', outFields: 'kod,nazev' });
+  obce.catch(() => {}); // případnou chybu ohlásí až await níže
   // S diakritikou hledáme přesně. Bez ní („hrabi“) musíme najít Hrabice i Hrabí: písmena, která diakritiku
   // mohou mít, nahradíme zástupným znakem a výsledek dofiltrujeme.
   let nalezene = cil === zacatek.toLowerCase() ? [] : await hledej(zacatek);
@@ -125,8 +135,7 @@ export async function najdiKu(nazev, limit) {
   const presne = (r) => bezDiakritiky(r.attributes.nazev) === cil;
   const rows = [...nalezene.filter(presne), ...nalezene.filter((r) => !presne(r))].slice(0, limit);
   if (!rows.length) return { celkem: 0, vysledky: [] };
-  const obce = await query(L.obec, { where: `kod IN (${[...new Set(rows.map((r) => r.attributes.obec))].join(',')})`, outFields: 'kod,nazev' });
-  const jmena = new Map(obce.map((o) => [o.attributes.kod, o.attributes.nazev]));
+  const jmena = new Map((await obce).map((o) => [o.attributes.kod, o.attributes.nazev]));
   const vysledky = rows.map(({ attributes: a }) => ({
     ku_kod: a.kod, nazev: a.nazev, obec: jmena.get(a.obec) ?? null, digitalni_mapa: a.existujedigitalnimapa === '1',
   }));
@@ -167,20 +176,21 @@ export async function najdiParcelu(ku, cislo) {
 }
 
 /** Parcela s hranicemi v S-JTSK (EPSG:5514); bez digitální mapy geometrie chybí. */
-export function parcelaSGeometrii(id) {
-  return cache.load(`parcela:${id}`, async () => {
-    const [f] = await query(L.parcela, { where: `id=${id}`, returnGeometry: 'true', outSR: '5514', outFields: POLE_PARCELA });
-    if (f) return f;
-    const [bod] = await query(L.parcelaBod, { where: `id=${id}`, outFields: POLE_PARCELA });
-    if (!bod) throw new ToolError(`Parcela s id ${id} v RÚIAN není. Id získáš z najdi_parcelu nebo parcela_v_bode.`);
-    return bod;
-  });
+export async function parcelaSGeometrii(id) {
+  const [f] = await query(L.parcela, { where: `id=${id}`, returnGeometry: 'true', outSR: '5514', outFields: POLE_PARCELA });
+  if (f) return f;
+  const [bod] = await query(L.parcelaBod, { where: `id=${id}`, outFields: POLE_PARCELA });
+  if (!bod) throw new ToolError(`Parcela s id ${id} v RÚIAN není. Id získáš z najdi_parcelu nebo parcela_v_bode.`);
+  return bod;
 }
 
-const nazevKu = (kod) => cache.load(`ku:${kod}`, async () => {
+const nazevKu = async (kod) => {
   const [ku] = await query(L.ku, { where: `kod=${kod}`, outFields: 'nazev' });
   return ku?.attributes.nazev ?? null;
-});
+};
+
+// Šest desetinných míst je asi 10 cm; delší čísla by jen zabírala místo v odpovědi.
+const zaokrouhli = (rings) => rings.map((ring) => ring.map((bod) => bod.map((v) => Math.round(v * 1e6) / 1e6)));
 
 export async function detailParcely(id, geojson) {
   const parcela = parcelaSGeometrii(id);
@@ -194,7 +204,7 @@ export async function detailParcely(id, geojson) {
     ...formatParcela(f.attributes),
     ku_nazev: ku,
     stavby: stavby.map((s) => formatStavba(s.attributes)),
-    ...(wgs ? { hranice_wgs84: wgs[0]?.geometry?.rings ?? null } : {}),
+    ...(wgs ? { hranice_wgs84: wgs[0]?.geometry?.rings ? zaokrouhli(wgs[0].geometry.rings) : null } : {}),
   };
 }
 
@@ -211,7 +221,11 @@ export async function sousedi(id) {
   const f = await parcelaSGeometrii(id);
   vyzadujGeometrii(f);
   const rows = await query(L.parcela, { ...polygon(f, 'esriSpatialRelIntersects'), outFields: POLE_PARCELA });
-  return rows.map((r) => formatParcela(r.attributes)).filter((p) => p.id !== String(id));
+  const ku = f.attributes.katastralniuzemi;
+  // Sousedů bývají desítky, proto jen to podstatné. Kód k. ú. jen u sousedů odjinud.
+  return rows.map((r) => formatParcela(r.attributes)).filter((p) => p.id !== String(id)).map((p) => ({
+    id: p.id, cislo: p.cislo, vymera_m2: p.vymera_m2, druh_pozemku: p.druh_pozemku, ...(p.ku_kod === ku ? {} : { ku_kod: p.ku_kod }),
+  }));
 }
 
 export async function uzemniOchrana(id) {
@@ -257,15 +271,77 @@ export function vyrez(rings, okraj) {
   return [cx - pul, cy - pul, cx + pul, cy + pul].map((v) => Math.round(v * 100) / 100);
 }
 
+// Od měřítka zhruba 1,4 m na bod ČÚZK hranice parcel nekreslí a vrátí prázdný obrázek.
+const MAPA_PX = 800;
+const MAPA_MAX_M = 1100;
+
 export async function mapaParcely(id, okraj) {
   const f = await parcelaSGeometrii(id);
   vyzadujGeometrii(f);
-  const bbox = vyrez(f.geometry.rings, okraj);
+  let bbox = vyrez(f.geometry.rings, okraj);
+  let upozorneni = null;
+  if (bbox[2] - bbox[0] > MAPA_MAX_M) {
+    const [x0, , x1] = vyrez(f.geometry.rings, 0);
+    const vejdeSe = x1 - x0 <= MAPA_MAX_M;
+    let stred = [(bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2];
+    if (!vejdeSe) {
+      // Uvnitř obří parcely nemusí být vidět žádná čára, proto vycentrujeme na nejbližší bod její hranice.
+      const vzdalenost = ([x, y]) => (x - stred[0]) ** 2 + (y - stred[1]) ** 2;
+      stred = f.geometry.rings.flat().reduce((a, b) => (vzdalenost(b) < vzdalenost(a) ? b : a));
+    }
+    bbox = vyrez([[stred]], MAPA_MAX_M / 2);
+    upozorneni = `Mapa je omezená na ${MAPA_MAX_M} × ${MAPA_MAX_M} m, větší plochu ČÚZK nevykreslí.`
+      + (vejdeSe ? '' : ' Parcela je větší, je vidět jen její část a uprostřed je její hranice.');
+  }
   const url = 'https://services.cuzk.gov.cz/wms/local-km-wms.asp?' + new URLSearchParams({
     SERVICE: 'WMS', VERSION: '1.3.0', REQUEST: 'GetMap', LAYERS: 'KN', STYLES: '', CRS: 'EPSG:5514',
-    BBOX: bbox.join(','), WIDTH: '800', HEIGHT: '800', FORMAT: 'image/png',
+    BBOX: bbox.join(','), WIDTH: String(MAPA_PX), HEIGHT: String(MAPA_PX), FORMAT: 'image/png',
   });
-  const res = await fetchRetry(url);
-  if (!res.headers.get('content-type')?.startsWith('image/')) throw new ToolError('WMS nevrátila obrázek, zkus to později.');
-  return { png: Buffer.from(await res.arrayBuffer()).toString('base64'), bbox, cislo: formatParcela(f.attributes).cislo };
+  const png = await mapy.load(url, async () => {
+    const res = await fetchRetry(url);
+    if (!res.headers.get('content-type')?.startsWith('image/')) throw new ToolError('WMS nevrátila obrázek, zkus to později.');
+    return Buffer.from(await res.arrayBuffer()).toString('base64');
+  });
+  return { png, bbox, upozorneni, cislo: formatParcela(f.attributes).cislo };
+}
+
+/** Všechno o jedné parcele najednou; dotazy běží souběžně. Co u parcely nejde zjistit, je v poli nedostupne. */
+export async function prehled({ adresa, parcela_id: zadaneId, okraj_m: okraj }) {
+  if (Boolean(adresa) === Boolean(zadaneId)) throw new ToolError('Zadej buď adresa, nebo parcela_id.');
+  let id = zadaneId;
+  let nalezena = null;
+  if (adresa) {
+    const nalezy = await najdiAdresu(adresa, 5);
+    const adresy = nalezy.filter((a) => a.adresni_misto_kod);
+    if (adresy.length !== 1) {
+      return { data: {
+        upozorneni: adresy.length ? 'Adres je víc. Vyber jednu a zavolej znovu s jejím celým názvem.' : 'Přesná adresa se nenašla, upřesni ji.',
+        moznosti: (adresy.length ? adresy : nalezy).map((a) => a.nazev),
+      } };
+    }
+    const [a] = adresy;
+    const { stavba } = await budovaNaAdrese(a.adresni_misto_kod);
+    id = stavba?.parcela_id ?? (await parcelaVBode(a.lon, a.lat))[0]?.id;
+    nalezena = { nazev: a.nazev, adresni_misto_kod: a.adresni_misto_kod, stavba_ruian_kod: a.stavba_ruian_kod };
+    if (!id) throw new ToolError(`K adrese ${a.nazev} se parcela nenašla.`);
+  }
+  const nedostupne = {};
+  const zkus = (nazev, dotaz) => dotaz.catch((e) => {
+    if (!(e instanceof ToolError)) throw e;
+    nedostupne[nazev] = e.message;
+    return null;
+  });
+  const [parcela, sousedniParcely, ochrana, mapa] = await Promise.all([
+    detailParcely(id, false),
+    zkus('sousedi', sousedi(id)),
+    zkus('ochrana_uzemi', uzemniOchrana(id)),
+    zkus('mapa', mapaParcely(id, okraj)),
+  ]);
+  return {
+    data: {
+      ...(nalezena ? { adresa: nalezena } : {}), parcela, sousedi: sousedniParcely, ochrana_uzemi: ochrana,
+      ...(Object.keys(nedostupne).length ? { nedostupne } : {}),
+    },
+    mapa,
+  };
 }

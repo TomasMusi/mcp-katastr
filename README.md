@@ -7,7 +7,7 @@ MCP server, díky kterému se můžeš Claude ptát na český katastr nemovitos
 Claude si sám zavolá potřebné nástroje a odpoví z živých dat ČÚZK. Server běží u tebe v počítači, jen čte a nic v katastru nemění.
 
 - **Cena:** 0 Kč. Žádnou placenou službu nepoužívá.
-- **Registrace:** pro devět nástrojů není potřeba. Dalších pět chce bezplatný klíč k API KN.
+- **Registrace:** pro deset nástrojů není potřeba. Dalších pět chce bezplatný klíč k API KN.
 
 ## Obsah
 
@@ -154,12 +154,26 @@ Nástroje na sebe navazují:
 adresa      -> najdi_adresu            -> adresni_misto_kod -> budova_na_adrese, kn_stavba
 název k. ú. -> najdi_katastralni_uzemi -> ku_kod            -> najdi_parcelu
 souřadnice  -> parcela_v_bode          -> parcela_id
+adresa nebo parcela_id -> prehled (vše najednou)
 parcela_id  -> detail_parcely, sousedni_parcely, ochrana_uzemi, mapa_parcely, kn_parcela
 ```
 
 `parcela_id` vrací `najdi_parcelu` a `parcela_v_bode` v poli `id` a `budova_na_adrese` v poli `parcela_id`.
 
 ### Bez klíče
+
+#### `prehled`
+
+Všechno o adrese nebo parcele jedním voláním: údaje o parcele, stavby na ní, sousedé, BPEJ, chráněná území a mapa.
+Je rychlejší než volat nástroje jednotlivě.
+
+| Parametr | Povinný | Popis |
+|---|---|---|
+| `adresa` | jeden z dvojice | adresa jako text |
+| `parcela_id` | jeden z dvojice | id parcely jako text |
+| `okraj_m` | ne | okolí na mapě v metrech 5–500, výchozí 40 |
+
+Když adrese odpovídá víc míst, vrátí v `moznosti` jejich seznam. Co u parcely nejde zjistit, popíše v `nedostupne`.
 
 #### `najdi_adresu`
 
@@ -235,6 +249,7 @@ Vrací číslo, výměru, druh pozemku, název k. ú., stavby na parcele a odkaz
 #### `sousedni_parcely`
 
 Parametr `parcela_id`. Vrací všechny parcely, které se dané parcely dotýkají, i kdyby jen rohem.
+U každé je id, číslo, výměra a druh pozemku. Kód k. ú. je jen u sousedů z jiného území, víc zjistí `detail_parcely`.
 
 #### `budova_na_adrese`
 
@@ -255,7 +270,10 @@ Zahrnuje i území, která se parcely jen dotýkají hranicí. Památkovou ochra
 | `parcela_id` | ano | id parcely jako text |
 | `okraj_m` | ne | okolí v metrech 5–500, výchozí 40 |
 
-Vrací obrázek PNG 800 × 800 bodů s parcelou uprostřed. U parcely bez hranic skončí chybou, stejně jako
+Vrací obrázek PNG 800 × 800 bodů s parcelou uprostřed. Mapa ukáže nejvýš 1 100 × 1 100 m, protože větší plochu
+ČÚZK nevykreslí. Z větší parcely je proto vidět jen část kolem její hranice a server na to upozorní.
+
+U parcely bez hranic skončí chybou, stejně jako
 `sousedni_parcely` a `ochrana_uzemi`. Týká se to území bez úplné digitální mapy.
 
 ### S klíčem
@@ -350,7 +368,7 @@ src/cache.js     omezená paměť na výsledky
 - **ArcGIS hlásí chyby se stavem 200.** Kontroluje se pole `error` v těle odpovědi.
 - **Druh číslování parcel:** 1 je stavební („st.“), 2 pozemková.
 - **API KN se po chybě nevolá znovu**, i neúspěšné volání se počítá do limitu.
-- **Paměť:** nejvýš 500 položek pro RÚIAN (10 minut) a 500 pro API KN (1 hodina). Po vypnutí serveru se smaže.
+- **Paměť:** nejvýš 1 000 odpovědí z RÚIAN a 30 map (10 minut) a 500 odpovědí z API KN (1 hodina). Po vypnutí serveru se smaže.
 - **Text pro uživatele** patří do `ToolError`. Ostatní chyby se navíc zapisují do chybového výstupu.
 
 ### Orientační rychlost
@@ -364,3 +382,5 @@ Medián z pěti měření na jednom počítači. Většinu času tvoří čekán
 | mapa | 0,3 s |
 | hledání adresy | 0,4 s |
 | adresa a hned její budova | 0,5 s |
+| `prehled` podle adresy | 0,8 s |
+| stejný dotaz znovu do 10 minut | téměř hned |

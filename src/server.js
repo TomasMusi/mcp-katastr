@@ -13,7 +13,8 @@ const ZDROJ_KN = 'ČÚZK, REST API KN – informativní údaje, užití jen k ú
 
 export function createServer() {
   const server = new McpServer({ name: 'cuzk', version: '0.1.0' }, {
-    instructions: 'Český katastr nemovitostí. Začni nástrojem najdi_adresu, nebo najdi_katastralni_uzemi a najdi_parcelu. '
+    instructions: 'Český katastr nemovitostí. Na obecný dotaz k adrese nebo parcele použij prehled, '
+      + 'vrátí vše jedním voláním. Parcelu podle čísla najdeš přes najdi_katastralni_uzemi a najdi_parcelu. '
       + 'Nástroje kn_* potřebují klíč a každé volání ubírá z denního limitu, proto nejdřív použij ty ostatní. '
       + 'Číslo LV platí jen uvnitř katastrálního území, uváděj je vždy s ním. '
       + 'Vlastníci, zástavy a břemena zde nejsou; dej uživateli odkaz_nahlizeni, sám ho neotvírej.',
@@ -34,7 +35,25 @@ export function createServer() {
   const verejne = async (p) => ({ ...(await p), zdroj: ZDROJ_RUIAN });
   const kn = async (path, params, opts) => ({ ...(await apiKn(path, params, opts)), zdroj: ZDROJ_KN });
 
+  const obrazek = (m) => [
+    { type: 'image', data: m.png, mimeType: 'image/png' },
+    { type: 'text', text: `Parcela ${m.cislo}${m.upozorneni ? '' : ' je uprostřed'}. Výřez S-JTSK ${m.bbox.join(', ')}. ${m.upozorneni ? `${m.upozorneni} ` : ''}© ČÚZK` },
+  ];
+
   // --- Bez klíče ---
+  tool('prehled', 'Přehled o adrese nebo parcele',
+    'Vše najednou: parcela, stavby, sousední parcely, BPEJ a chráněná území, katastrální mapa. Zadej adresu, nebo parcela_id. '
+    + 'Rychlejší než volat nástroje jednotlivě. Bez klíče.',
+    {
+      adresa: z.string().min(2).max(100).optional().describe('Např. „Václavské náměstí 55, Praha“'),
+      parcela_id: id(PARCELA_ID).optional(),
+      okraj_m: z.number().min(5).max(500).default(40).describe('Okolí parcely na mapě v metrech'),
+    },
+    async (args) => {
+      const { data, mapa } = await ruian.prehled(args);
+      return { content: [{ type: 'text', text: JSON.stringify({ ...data, zdroj: ZDROJ_RUIAN }) }, ...(mapa ? obrazek(mapa) : [])] };
+    });
+
   tool('najdi_adresu', 'Najít adresu',
     'Volné hledání adresy, obce nebo ulice (nevadí chybějící diakritika). Vrací kód adresního místa a souřadnice WGS84. Bez klíče.',
     { dotaz: z.string().min(2).max(100).describe('Např. „Václavské náměstí 55, Praha“'), limit: z.number().int().min(1).max(20).default(5) },
@@ -64,7 +83,7 @@ export function createServer() {
     { parcela_id: id(PARCELA_ID), hranice: z.boolean().default(false).describe('Přidat lomové body [lon, lat]') },
     ({ parcela_id, hranice }) => verejne(ruian.detailParcely(parcela_id, hranice)));
 
-  tool('sousedni_parcely', 'Sousední parcely', 'Parcely, které se dané parcely dotýkají (i jen rohem). Bez klíče.',
+  tool('sousedni_parcely', 'Sousední parcely', 'Parcely, které se dané parcely dotýkají (i jen rohem). ku_kod je jen u těch z jiného k.ú. Bez klíče.',
     { parcela_id: id(PARCELA_ID) },
     ({ parcela_id }) => verejne(ruian.sousedi(parcela_id).then((parcely) => ({ parcely }))));
 
@@ -79,13 +98,7 @@ export function createServer() {
 
   tool('mapa_parcely', 'Katastrální mapa', 'Výřez katastrální mapy (PNG) se středem na parcele. Bez klíče.',
     { parcela_id: id(PARCELA_ID), okraj_m: z.number().min(5).max(500).default(40).describe('Okolí parcely v metrech') },
-    async ({ parcela_id, okraj_m }) => {
-      const m = await ruian.mapaParcely(parcela_id, okraj_m);
-      return { content: [
-        { type: 'image', data: m.png, mimeType: 'image/png' },
-        { type: 'text', text: `Uprostřed parcela ${m.cislo}. Výřez S-JTSK ${m.bbox.join(', ')}. © ČÚZK` },
-      ] };
-    });
+    async ({ parcela_id, okraj_m }) => ({ content: obrazek(await ruian.mapaParcely(parcela_id, okraj_m)) }));
 
   // --- S klíčem API KN ---
   tool('kn_parcela', 'KN: parcela a číslo LV', 'Číslo LV, způsob ochrany, BPEJ a plomby parcely. Klíč, 1 volání z limitu.',
