@@ -95,6 +95,7 @@ export function upravAdresu(dotaz) {
     .replace(/(?<!\p{L})(?:PSČ|CZ)[ .-]*(?=[1-7]\d\d ?\d\d(?!\d))/giu, '') // „PSČ 61400“, „CZ-61400“
     .replace(/(?<![\p{L}\p{N}/])([1-7]\d\d) (\d\d)(?![\p{L}\p{N}/])/gu, '$1$2') // PSČ „614 00“
     .replace(/(?<!\p{L})[čc]\.? ?p\.? ?(?=\d)/giu, '') // „č. p. 5“
+    .replace(/(?<!\p{L})(?:[čc]\.? ?ev?\.?|ev\.? ?[čc]\.?) ?(?=\d)/giu, 'č.ev. ') // „č. ev. 5“, „ev. č. 5“
     .replace(/(\d) ([a-z])(?=,| *$)/giu, '$1$2') // „15 a“
     .replace(/, *okres [^,]+/giu, '')
     .replace(/(^|, ?)(?:ul\.|ulice(?= )) ?/giu, '$1')
@@ -118,9 +119,14 @@ function rozloz(adresa) {
  * Geokodér plete číslo domu s číslem obvodu („Dlouhá 1, Praha 1“) a vrací nejvýš 15 výsledků, takže správný dům
  * může chybět. Pak ho dohledáme přímo mezi adresami téže ulice; dotaz je omezený polohou, proto je rychlý.
  */
-async function vyberCislo(kandidati, cisla) {
+async function vyberCislo(kandidati, cisla, evidencni) {
   const jeAdresa = (c) => c.attributes?.Type === 'AdresniMisto';
-  const sedi = (nazev) => cisla.some((casti) => casti.every((x) => rozloz(nazev).cisla.includes(x)));
+  const sedi = (nazev) => {
+    const dum = rozloz(nazev).cisla;
+    // Číslo evidenční (chaty) a popisné jsou různé řady.
+    if (evidencni && !nazev.includes('č.ev.')) return false;
+    return cisla.some((casti) => (casti.length > 1 ? casti.join('/') === dum.join('/') : dum.includes(casti[0])));
+  };
   const adresy = kandidati.filter(jeAdresa);
   if (!cisla.length || !adresy.length) return kandidati;
   if (adresy.some((c) => sedi(c.address))) return kandidati.filter((c) => !jeAdresa(c) || sedi(c.address));
@@ -133,18 +139,21 @@ async function vyberCislo(kandidati, cisla) {
   const rows = await query(L.adresa, {
     where: `adresa LIKE ${sqlText(`${ulice} %`)}`, geometry: [x0 - e, y0 - e, x1 + e, y1 + e].join(','), geometryType: 'esriGeometryEnvelope',
     inSR: '4326', spatialRel: 'esriSpatialRelIntersects', outFields: 'kod,adresa,stavebniobjekt', returnGeometry: 'true', outSR: '4326',
-  });
+  }).catch((err) => { if (err instanceof ToolError) return []; throw err; }); // výsledky geokodéru máme i tak
   const nalezene = rows.filter((r) => r.geometry && rozloz(r.attributes.adresa).ulice === ulice && sedi(r.attributes.adresa));
   if (nalezene.length) return nalezene.map((r) => ({ address: r.attributes.adresa, location: r.geometry, attributes: { Type: 'AdresniMisto' } }));
   return kandidati.map((c) => (jeAdresa(c) ? { ...c, jineCislo: true } : c));
 }
 
-export async function najdiAdresu(dotaz, limit) {
+export const najdiAdresu = async (dotaz, limit) => (await hledejAdresu(dotaz, limit)).vysledky;
+
+export async function hledejAdresu(dotaz, limit) {
   const text = upravAdresu(dotaz);
   if (!/[\p{L}\p{N}]/u.test(text)) throw new ToolError('Zadej adresu, ulici nebo obec.');
   const data = await call(GEOCODER, { SingleLine: text, outSR: '4326', maxLocations: '15', outFields: '*' });
   const sPolohou = (data.candidates ?? []).filter((c) => Number.isFinite(c.location?.x) && Number.isFinite(c.location?.y));
-  const kandidati = (await vyberCislo(sPolohou, hledanaCisla(text))).slice(0, limit);
+  const shody = await vyberCislo(sPolohou, hledanaCisla(text), text.includes('č.ev.'));
+  const kandidati = shody.slice(0, limit);
   // Tabulka adres nemá index na text ani kód (O(n) přes celou ČR), na polohu ano. Proto hledáme v místě kandidáta.
   const kody = await Promise.all(kandidati.map(async (c) => {
     if (c.attributes?.Type !== 'AdresniMisto') return null;
@@ -158,7 +167,7 @@ export async function najdiAdresu(dotaz, limit) {
     if (a) cache.set(`adresa:${a.kod}`, Promise.resolve(a));
     return a;
   }));
-  return kandidati.map((c, i) => ({
+  const vysledky = kandidati.map((c, i) => ({
     nazev: c.address,
     typ: c.attributes?.Type ?? null,
     adresni_misto_kod: kody[i]?.kod ?? null,
@@ -167,6 +176,7 @@ export async function najdiAdresu(dotaz, limit) {
     lat: c.location.y,
     ...(c.jineCislo ? { jine_cislo: true } : {}),
   }));
+  return { vysledky, celkem: shody.length };
 }
 
 export async function najdiKu(nazev, limit) {
@@ -382,6 +392,7 @@ export async function mapaParcely(id, okraj) {
     const res = await fetchRetry(url);
     if (!res.headers.get('content-type')?.startsWith('image/')) throw new ToolError('WMS nevrátila obrázek, zkus to později.');
     const data = await res.arrayBuffer().catch(() => { throw new ToolError('Mapu se nepodařilo stáhnout celou, zkus to znovu.'); });
+    if (!data.byteLength) throw new ToolError('ČÚZK poslal prázdnou mapu, zkus to znovu.');
     return Buffer.from(data).toString('base64');
   });
   return { png, bbox, upozorneni, cislo: formatParcela(f.attributes).cislo };
