@@ -6,7 +6,14 @@ import * as ruian from './ruian.js';
 
 // Modely občas pošlou id jako číslo a kód jako text, proto převod.
 const id = (popis) => z.coerce.string().regex(/^[1-9]\d{0,27}$/, 'Id je číslo zapsané jako text').describe(popis);
-const cele = (min, max) => z.preprocess((v) => (typeof v === 'string' && /^\d+$/.test(v) ? Number(v) : v), z.number().int().min(min).max(max));
+const naCislo = (v) => (typeof v === 'string' && /^-?\d+(\.\d+)?$/.test(v.trim()) ? Number(v) : v);
+const cislo = (schema) => z.preprocess(naCislo, schema);
+const cele = (min, max) => cislo(z.number().int().min(min).max(max));
+// Nepovinné parametry modely posílají i jako null nebo "", to znamená totéž jako nevyplněno.
+const prazdne = (v) => (v === null || v === '' ? undefined : v);
+const nepovinne = (schema) => z.preprocess(prazdne, schema.optional()).optional();
+const vychozi = (schema, hodnota) => z.preprocess((v) => naCislo(prazdne(v)), schema.default(hodnota)).default(hodnota);
+const okraj = (popis) => vychozi(z.number().min(5).max(500), 40).describe(popis);
 const kod = (max, popis) => cele(1, max).describe(popis);
 const PARCELA_ID = 'Id parcely z najdi_parcelu, parcela_v_bode nebo najdi_adresu → budova_na_adrese';
 const ZDROJ_RUIAN = '© ČÚZK, RÚIAN';
@@ -46,9 +53,9 @@ export function createServer() {
     'Vše najednou: parcela, stavby, sousední parcely, BPEJ a chráněná území, katastrální mapa. Zadej adresu, nebo parcela_id. '
     + 'Rychlejší než volat nástroje jednotlivě. Bez klíče.',
     {
-      adresa: z.string().min(2).max(100).optional().describe('Např. „Václavské náměstí 55, Praha“'),
-      parcela_id: id(PARCELA_ID).optional(),
-      okraj_m: z.number().min(5).max(500).default(40).describe('Okolí parcely na mapě v metrech'),
+      adresa: nepovinne(z.string().min(2).max(100)).describe('Např. „Václavské náměstí 55, Praha“'),
+      parcela_id: nepovinne(id(PARCELA_ID)).describe(PARCELA_ID),
+      okraj_m: okraj('Okolí parcely na mapě v metrech'),
     },
     async (args) => {
       const { data, mapa } = await ruian.prehled(args);
@@ -57,12 +64,12 @@ export function createServer() {
 
   tool('najdi_adresu', 'Najít adresu',
     'Volné hledání adresy, obce nebo ulice (nevadí chybějící diakritika). Vrací kód adresního místa a souřadnice WGS84. Bez klíče.',
-    { dotaz: z.string().min(2).max(100).describe('Např. „Václavské náměstí 55, Praha“'), limit: z.number().int().min(1).max(20).default(5) },
+    { dotaz: z.string().min(2).max(100).describe('Např. „Václavské náměstí 55, Praha“'), limit: vychozi(z.number().int().min(1).max(20), 5) },
     ({ dotaz, limit }) => verejne(ruian.najdiAdresu(dotaz, limit).then((vysledky) => ({ vysledky }))));
 
   tool('najdi_katastralni_uzemi', 'Najít katastrální území',
     'Kód katastrálního území podle začátku názvu (nevadí chybějící diakritika ani velikost písmen). Pole celkem říká, kolik jich vyhovuje. Bez klíče.',
-    { nazev: z.string().min(2).max(60), limit: z.number().int().min(1).max(50).default(10) },
+    { nazev: z.string().min(2).max(60), limit: vychozi(z.number().int().min(1).max(50), 10) },
     ({ nazev, limit }) => verejne(ruian.najdiKu(nazev, limit)));
 
   tool('najdi_parcelu', 'Najít parcelu podle čísla',
@@ -72,8 +79,8 @@ export function createServer() {
 
   tool('parcela_v_bode', 'Parcela na souřadnicích', 'Na které parcele leží bod WGS84. Bez klíče.',
     {
-      lon: z.number().min(12).max(19).describe('Zeměpisná délka, v ČR 12–19'),
-      lat: z.number().min(48.5).max(51.1).describe('Zeměpisná šířka, v ČR 48,5–51,1'),
+      lon: cislo(z.number().min(12).max(19)).describe('Zeměpisná délka, v ČR 12–19'),
+      lat: cislo(z.number().min(48.5).max(51.1)).describe('Zeměpisná šířka, v ČR 48,5–51,1'),
     },
     ({ lon, lat }) => verejne(ruian.parcelaVBode(lon, lat).then((parcely) => ({
       parcely,
@@ -81,12 +88,12 @@ export function createServer() {
     }))));
 
   tool('detail_parcely', 'Detail parcely', 'Výměra, druh pozemku a stavby na parcele, volitelně hranice. Bez čísla LV. Bez klíče.',
-    { parcela_id: id(PARCELA_ID), hranice: z.boolean().default(false).describe('Přidat lomové body [lon, lat]') },
+    { parcela_id: id(PARCELA_ID), hranice: z.preprocess((v) => ({ true: true, false: false })[v] ?? prazdne(v), z.boolean().default(false)).default(false).describe('Přidat lomové body [lon, lat]') },
     ({ parcela_id, hranice }) => verejne(ruian.detailParcely(parcela_id, hranice)));
 
   tool('sousedni_parcely', 'Sousední parcely', 'Parcely, které se dané parcely dotýkají (i jen rohem). ku_kod je jen u těch z jiného k.ú. Bez klíče.',
     { parcela_id: id(PARCELA_ID) },
-    ({ parcela_id }) => verejne(ruian.sousedi(parcela_id).then((parcely) => ({ parcely }))));
+    ({ parcela_id }) => verejne(ruian.sousedi(parcela_id).then((vsichni) => ruian.zkratSousedy(vsichni, 'parcely'))));
 
   tool('budova_na_adrese', 'Budova na adrese', 'Technické údaje budovy a id její parcely podle kódu adresního místa. Bez klíče.',
     { adresni_misto_kod: kod(999999999, 'Kód z najdi_adresu') },
@@ -98,7 +105,7 @@ export function createServer() {
     ({ parcela_id }) => verejne(ruian.uzemniOchrana(parcela_id)));
 
   tool('mapa_parcely', 'Katastrální mapa', 'Výřez katastrální mapy (PNG) se středem na parcele. Bez klíče.',
-    { parcela_id: id(PARCELA_ID), okraj_m: z.number().min(5).max(500).default(40).describe('Okolí parcely v metrech') },
+    { parcela_id: id(PARCELA_ID), okraj_m: okraj('Okolí parcely v metrech') },
     async ({ parcela_id, okraj_m }) => ({ content: obrazek(await ruian.mapaParcely(parcela_id, okraj_m)) }));
 
   // --- S klíčem API KN ---
@@ -114,7 +121,7 @@ export function createServer() {
 
   tool('kn_rizeni', 'KN: stav řízení', 'Stav řízení, např. V-1234/2026-101. Klíč, 1 volání z limitu.',
     {
-      typ: z.enum(['V', 'Z', 'PGP', 'PD', 'ZPV']).describe('V = vklad, Z = záznam, PGP = potvrzení geometrického plánu'),
+      typ: z.preprocess((v) => (typeof v === 'string' ? v.trim().toUpperCase() : v), z.enum(['V', 'Z', 'PGP', 'PD', 'ZPV'])).describe('V = vklad, Z = záznam, PGP = potvrzení geometrického plánu'),
       cislo: kod(99999999, 'Pořadové číslo'), rok: cele(2003, 2099),
       pracoviste: kod(999, 'Kód pracoviště, číslo za pomlčkou na konci spisové značky'),
     },

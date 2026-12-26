@@ -85,10 +85,21 @@ function formatStavba(a) {
   };
 }
 
-export async function najdiAdresu(dotaz, limit) {
-  // Geokodér na apostrofu a dalších zvláštních znacích spadne, adresy je nepotřebují.
+/** Běžné zápisy převede na tvar, kterému geokodér rozumí. */
+export function upravAdresu(dotaz) {
   // NFC: macOS posílá háčky a čárky jako samostatné znaky, ty by se jinak smazaly.
-  const text = dotaz.normalize('NFC').replace(/[^\p{L}\p{N}.,/-]+/gu, ' ').trim();
+  return dotaz.normalize('NFC')
+    // Na apostrofu a dalších zvláštních znacích geokodér spadne, adresy je nepotřebují.
+    .replace(/[^\p{L}\p{N}.,/-]+/gu, ' ')
+    .replace(/(?<![\p{L}\p{N}/])([1-7]\d\d) (\d\d)(?![\p{L}\p{N}/])/gu, '$1$2') // PSČ „614 00“
+    .replace(/(?<!\p{L})č\.? ?p\.? ?(?=\d)/giu, '') // „č. p. 5“
+    .replace(/(^|, ?)(?:ul\.|ulice(?= )) ?/giu, '$1')
+    .replace(/[ ,]+(?:Česká republika|Česko|Czech Republic|Czechia|ČR|CZ)[ .]*$/iu, '')
+    .trim();
+}
+
+export async function najdiAdresu(dotaz, limit) {
+  const text = upravAdresu(dotaz);
   if (!/[\p{L}\p{N}]/u.test(text)) throw new ToolError('Zadej adresu, ulici nebo obec.');
   const data = await call(GEOCODER, { SingleLine: text, outSR: '4326', maxLocations: String(limit), outFields: '*' });
   const kandidati = data.candidates ?? [];
@@ -193,6 +204,23 @@ const nazevKu = async (kod) => {
 };
 
 // Šest desetinných míst je asi 10 cm; delší čísla by jen zabírala místo v odpovědi.
+const MAX_BODU = 2000;
+const MAX_SOUSEDU = 200;
+
+/** Dlouhá odpověď by se modelu nevešla; vynechá body rovnoměrně, první a poslední v každém prstenci zůstanou. */
+function zkratHranice(rings) {
+  const bodu = rings.reduce((n, ring) => n + ring.length, 0);
+  if (bodu <= MAX_BODU) return { hranice_wgs84: zaokrouhli(rings) };
+  const krok = Math.ceil(bodu / MAX_BODU);
+  const mene = rings.map((ring) => (ring.length <= 4 * krok ? ring : ring.filter((_, i) => i % krok === 0 || i === ring.length - 1)));
+  return { hranice_wgs84: zaokrouhli(mene), upozorneni: `Hranice má ${bodu} bodů, uvedený je jen každý ${krok}. bod. Tvar je proto přibližný.` };
+}
+
+export function zkratSousedy(vsichni, pole) {
+  return vsichni.length <= MAX_SOUSEDU ? { [pole]: vsichni }
+    : { [pole]: vsichni.slice(0, MAX_SOUSEDU), upozorneni: `Sousedů je ${vsichni.length}, uvedeno je jen prvních ${MAX_SOUSEDU}.` };
+}
+
 const zaokrouhli = (rings) => rings.map((ring) => ring.map((bod) => bod.map((v) => Math.round(v * 1e6) / 1e6)));
 
 export async function detailParcely(id, geojson) {
@@ -207,7 +235,7 @@ export async function detailParcely(id, geojson) {
     ...formatParcela(f.attributes),
     ku_nazev: ku,
     stavby: stavby.map((s) => formatStavba(s.attributes)),
-    ...(wgs ? { hranice_wgs84: wgs[0]?.geometry?.rings ? zaokrouhli(wgs[0].geometry.rings) : null } : {}),
+    ...(wgs ? (wgs[0]?.geometry?.rings ? zkratHranice(wgs[0].geometry.rings) : { hranice_wgs84: null }) : {}),
   };
 }
 
@@ -345,7 +373,7 @@ export async function prehled({ adresa, parcela_id: zadaneId, okraj_m: okraj }) 
   ]);
   return {
     data: {
-      ...(nalezena ? { adresa: nalezena } : {}), parcela, sousedi: sousedniParcely, ochrana_uzemi: ochrana,
+      ...(nalezena ? { adresa: nalezena } : {}), parcela, ...(sousedniParcely ? zkratSousedy(sousedniParcely, 'sousedi') : { sousedi: null }), ochrana_uzemi: ochrana,
       ...(Object.keys(nedostupne).length ? { nedostupne } : {}),
     },
     mapa,

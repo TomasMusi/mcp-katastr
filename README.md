@@ -250,6 +250,7 @@ Vrací číslo, výměru, druh pozemku, název k. ú., stavby na parcele a odkaz
 
 Parametr `parcela_id`. Vrací všechny parcely, které se dané parcely dotýkají, i kdyby jen rohem.
 U každé je id, číslo, výměra a druh pozemku. Kód k. ú. je jen u sousedů z jiného území, víc zjistí `detail_parcely`.
+Vypíše nejvýš 200 sousedů, a když jich je víc, řekne kolik.
 
 #### `budova_na_adrese`
 
