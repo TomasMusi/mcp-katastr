@@ -86,21 +86,30 @@ function formatStavba(a) {
   };
 }
 
+// Za těmito městy se píše číslo pošty („Brno 14“), v RÚIAN není. Praha 1–22 jsou naopak skutečné obvody.
+const MESTA_S_POSTOU = 'Brno|Plzeň|Ostrava|Olomouc|Liberec|Pardubice|Hradec Králové|České Budějovice|Ústí nad Labem|Karlovy Vary|Zlín|Jihlava|Opava|Havířov|Karviná|Most|Děčín|Teplice';
+const CISLO_POSTY = new RegExp(`^(?=[^,]*\\d)(.*, ?(?:${MESTA_S_POSTOU})) \\d{1,2}$`, 'iu');
+
 /** Běžné zápisy převede na tvar, kterému geokodér rozumí. */
 export function upravAdresu(dotaz) {
   // NFC: macOS posílá háčky a čárky jako samostatné znaky, ty by se jinak smazaly.
   return dotaz.normalize('NFC')
     // Na apostrofu a dalších zvláštních znacích geokodér spadne, adresy je nepotřebují.
     .replace(/[^\p{L}\p{N}.,/-]+/gu, ' ')
+    .replace(/(\p{L}{2,}\.)(?=\p{L})/gu, '$1 ') // „Dr.Milady“
+    .replace(/(\p{L}{4,})(?=\d)/gu, '$1 ') // „Dlouhá8“
+    .replace(/,? ?(?<!\p{L})byt(?: ?č\.?)? ?\d+(?!\d)|,? ?(?<!\d)\d{1,2}\. ?(?:patro|podlaží|NP)(?!\p{L})/giu, '')
     .replace(/(?<!\p{L})(?:PSČ|CZ)[ .-]*(?=[1-7]\d\d ?\d\d(?!\d))/giu, '') // „PSČ 61400“, „CZ-61400“
     .replace(/(?<![\p{L}\p{N}/])([1-7]\d\d) (\d\d)(?![\p{L}\p{N}/])/gu, '$1$2') // PSČ „614 00“
     .replace(/(?<!\p{L})[čc]\.? ?p\.? ?(?=\d)/giu, '') // „č. p. 5“
     .replace(/(?<!\p{L})(?:[čc]\.? ?ev?\.?|ev\.? ?[čc]\.?) ?(?=\d)/giu, 'č.ev. ') // „č. ev. 5“, „ev. č. 5“
+    .replace(/(?<!\p{L})č(?:íslo|\. ?o\.|\.) ?(?=\d)/giu, '') // „č. 8“, „č.o. 8“
     .replace(/(\d) ([a-z])(?=,| *$)/giu, '$1$2') // „15 a“
     .replace(/, *okres [^,]+/giu, '')
     .replace(/(^|, ?)(?:ul\.|ulice(?= )) ?/giu, '$1')
     .replace(/[ ,]+(?:Česká republika|Česko|Czech Republic|Czechia|ČR|CZ)[ .]*$/iu, '')
-    .trim();
+    .trim()
+    .replace(CISLO_POSTY, '$1');
 }
 
 /** Čísla domu z dotazu; bez PSČ, čísla pražského obvodu a dat v názvech ulic („28. října“). */
@@ -283,18 +292,19 @@ export function zkratSousedy(vsichni, pole) {
 
 const zaokrouhli = (rings) => rings.map((ring) => ring.map((bod) => bod.map((v) => Math.round(v * 1e6) / 1e6)));
 
-export async function detailParcely(id, geojson) {
+/** zkus(pole, dotaz) smí výpadek vedlejšího údaje spolknout, jinak chyba projde ven. */
+export async function detailParcely(id, geojson, zkus = (_, dotaz) => dotaz) {
   const parcela = parcelaSGeometrii(id);
   const [f, ku, stavby, wgs] = await Promise.all([
     parcela,
-    parcela.then((p) => nazevKu(p.attributes.katastralniuzemi)),
-    query(L.stavba, { where: `identifikacniparcela=${id}`, outFields: POLE_STAVBA }),
+    zkus('ku_nazev', parcela.then((p) => nazevKu(p.attributes.katastralniuzemi))),
+    zkus('stavby', query(L.stavba, { where: `identifikacniparcela=${id}`, outFields: POLE_STAVBA })),
     geojson ? query(L.parcela, { where: `id=${id}`, returnGeometry: 'true', outSR: '4326', outFields: 'id' }) : null,
   ]);
   return {
     ...formatParcela(f.attributes),
     ku_nazev: ku,
-    stavby: stavby.map((s) => formatStavba(s.attributes)),
+    stavby: stavby && stavby.map((s) => formatStavba(s.attributes)),
     ...(wgs ? (wgs[0]?.geometry?.rings ? zkratHranice(wgs[0].geometry.rings) : { hranice_wgs84: null }) : {}),
   };
 }
@@ -411,7 +421,7 @@ export async function prehled({ adresa, parcela_id: zadaneId, okraj_m: okraj }) 
     if (adresy.length !== 1) {
       return { data: {
         upozorneni: adresy.length ? 'Adres je víc. Vyber jednu a zavolej znovu s jejím celým názvem.' : (nalezy.some((a) => a.jine_cislo) ? 'Dům s tímto číslem se nenašel, tohle jsou jiné domy v okolí.' : 'Přesná adresa se nenašla, upřesni ji.'),
-        moznosti: (adresy.length ? adresy : nalezy).map((a) => a.nazev),
+        moznosti: [...new Set((adresy.length ? adresy : nalezy).map((a) => a.nazev))],
       } };
     }
     const [a] = adresy;
@@ -427,7 +437,7 @@ export async function prehled({ adresa, parcela_id: zadaneId, okraj_m: okraj }) 
     return null;
   });
   const [parcela, sousedniParcely, ochrana, mapa] = await Promise.all([
-    detailParcely(id, false),
+    detailParcely(id, false, zkus),
     zkus('sousedi', sousedi(id)),
     zkus('ochrana_uzemi', uzemniOchrana(id)),
     zkus('mapa', mapaParcely(id, okraj)),

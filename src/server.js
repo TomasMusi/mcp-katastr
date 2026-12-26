@@ -66,7 +66,7 @@ export function createServer() {
     'Volné hledání adresy, obce nebo ulice (nevadí chybějící diakritika). Vrací kód adresního místa a souřadnice WGS84. jine_cislo: true znamená, že hledaný dům se nenašel a tohle je jiný. Bez klíče.',
     { dotaz: z.string().min(2).max(100).describe('Např. „Václavské náměstí 55, Praha“'), limit: vychozi(z.number().int().min(1).max(20), 5) },
     ({ dotaz, limit }) => verejne(ruian.hledejAdresu(dotaz, limit).then(({ vysledky, celkem }) => {
-      if (!celkem) return { vysledky, upozorneni: 'Adresa se nenašla. Zkus ji zkrátit na ulici, číslo a obec, nebo vynechat číslo.' };
+      if (!celkem) return { vysledky, upozorneni: 'Adresa se nenašla. Zkus jen ulici, číslo a obec bez PSČ a městské části, nebo vynechat číslo.' };
       if (celkem > vysledky.length) return { vysledky, upozorneni: `Shod je nejméně ${celkem}, uvedeno je jen prvních ${vysledky.length}. Upřesni obec nebo PSČ.` };
       return { vysledky };
     })));
