@@ -1,0 +1,109 @@
+import { McpServer } from '@modelcontextprotocol/server';
+import * as z from 'zod/v4';
+import { apiKn } from './apikn.js';
+import { ToolError } from './http.js';
+import * as ruian from './ruian.js';
+
+const id = (popis) => z.string().regex(/^[1-9]\d{0,27}$/, 'Id je číslo zapsané jako text').describe(popis);
+const kod = (max, popis) => z.number().int().min(1).max(max).describe(popis);
+const PARCELA_ID = 'Id parcely z najdi_parcelu, parcela_v_bode nebo najdi_adresu → budova_na_adrese';
+const ZDROJ_RUIAN = '© ČÚZK, RÚIAN';
+const ZDROJ_KN = 'ČÚZK, REST API KN – informativní údaje, užití jen k účelům § 1 odst. 2 katastrálního zákona';
+
+export function createServer() {
+  const server = new McpServer({ name: 'cuzk', version: '0.1.0' }, {
+    instructions: 'Český katastr nemovitostí. Začni nástrojem najdi_adresu, nebo najdi_katastralni_uzemi a najdi_parcelu. '
+      + 'Nástroje kn_* potřebují klíč a každé volání ubírá z denního limitu, proto nejdřív použij ty ostatní. '
+      + 'Číslo LV platí jen uvnitř katastrálního území, uváděj je vždy s ním. '
+      + 'Vlastníci, zástavy a břemena zde nejsou; dej uživateli odkaz_nahlizeni, sám ho neotvírej.',
+  });
+
+  const tool = (name, title, description, shape, run) => server.registerTool(name, {
+    title, description, inputSchema: z.object(shape),
+    annotations: { readOnlyHint: true, openWorldHint: true },
+  }, async (args) => {
+    try {
+      const out = await run(args);
+      return out.content ? out : { content: [{ type: 'text', text: JSON.stringify(out) }] };
+    } catch (e) {
+      if (!(e instanceof ToolError)) console.error(name, e);
+      return { isError: true, content: [{ type: 'text', text: e instanceof ToolError ? e.message : `Neočekávaná chyba: ${e.message}` }] };
+    }
+  });
+  const verejne = async (p) => ({ ...(await p), zdroj: ZDROJ_RUIAN });
+  const kn = async (path, params, opts) => ({ ...(await apiKn(path, params, opts)), zdroj: ZDROJ_KN });
+
+  // --- Bez klíče ---
+  tool('najdi_adresu', 'Najít adresu',
+    'Volné hledání adresy, obce nebo ulice (nevadí chybějící diakritika). Vrací kód adresního místa a souřadnice WGS84. Bez klíče.',
+    { dotaz: z.string().min(2).max(100).describe('Např. „Václavské náměstí 55, Praha“'), limit: z.number().int().min(1).max(20).default(5) },
+    ({ dotaz, limit }) => verejne(ruian.najdiAdresu(dotaz, limit).then((vysledky) => ({ vysledky }))));
+
+  tool('najdi_katastralni_uzemi', 'Najít katastrální území',
+    'Kód katastrálního území podle začátku názvu (s diakritikou, na velikosti písmen nezáleží). Bez klíče.',
+    { nazev: z.string().min(2).max(60), limit: z.number().int().min(1).max(50).default(10) },
+    ({ nazev, limit }) => verejne(ruian.najdiKu(nazev, limit).then((vysledky) => ({ vysledky }))));
+
+  tool('najdi_parcelu', 'Najít parcelu podle čísla',
+    'Parcela podle kódu k.ú. a čísla: 123, 123/4, stavební st. 123/4. „st. 5“ a „5“ jsou různé parcely. Bez klíče.',
+    { ku_kod: kod(999999, 'Šestimístný kód k.ú. z najdi_katastralni_uzemi'), cislo: z.string().max(20) },
+    ({ ku_kod, cislo }) => verejne(ruian.najdiParcelu(ku_kod, cislo)));
+
+  tool('parcela_v_bode', 'Parcela na souřadnicích', 'Na které parcele leží bod WGS84. Bez klíče.',
+    {
+      lon: z.number().min(12).max(19).describe('Zeměpisná délka, v ČR 12–19'),
+      lat: z.number().min(48.5).max(51.1).describe('Zeměpisná šířka, v ČR 48,5–51,1'),
+    },
+    ({ lon, lat }) => verejne(ruian.parcelaVBode(lon, lat).then((parcely) => ({ parcely }))));
+
+  tool('detail_parcely', 'Detail parcely', 'Výměra, druh pozemku a stavby na parcele, volitelně hranice. Bez čísla LV. Bez klíče.',
+    { parcela_id: id(PARCELA_ID), hranice: z.boolean().default(false).describe('Přidat lomové body [lon, lat]') },
+    ({ parcela_id, hranice }) => verejne(ruian.detailParcely(parcela_id, hranice)));
+
+  tool('sousedni_parcely', 'Sousední parcely', 'Parcely, které se dané parcely dotýkají (i jen rohem). Bez klíče.',
+    { parcela_id: id(PARCELA_ID) },
+    ({ parcela_id }) => verejne(ruian.sousedi(parcela_id).then((parcely) => ({ parcely }))));
+
+  tool('budova_na_adrese', 'Budova na adrese', 'Technické údaje budovy a id její parcely podle kódu adresního místa. Bez klíče.',
+    { adresni_misto_kod: kod(999999999, 'Kód z najdi_adresu') },
+    ({ adresni_misto_kod }) => verejne(ruian.budovaNaAdrese(adresni_misto_kod)));
+
+  tool('ochrana_uzemi', 'BPEJ a chráněná území',
+    'Kódy BPEJ a chráněná území přírody, která se parcely dotýkají (i jen hranicí, takže část patří sousedům; BPEJ přímo k parcele dá kn_parcela). Nezahrnuje věcná břemena ani památkovou ochranu. Bez klíče.',
+    { parcela_id: id(PARCELA_ID) },
+    ({ parcela_id }) => verejne(ruian.uzemniOchrana(parcela_id)));
+
+  tool('mapa_parcely', 'Katastrální mapa', 'Výřez katastrální mapy (PNG) se středem na parcele. Bez klíče.',
+    { parcela_id: id(PARCELA_ID), okraj_m: z.number().min(5).max(500).default(40).describe('Okolí parcely v metrech') },
+    async ({ parcela_id, okraj_m }) => {
+      const m = await ruian.mapaParcely(parcela_id, okraj_m);
+      return { content: [
+        { type: 'image', data: m.png, mimeType: 'image/png' },
+        { type: 'text', text: `Uprostřed parcela ${m.cislo}. Výřez S-JTSK ${m.bbox.join(', ')}. © ČÚZK` },
+      ] };
+    });
+
+  // --- S klíčem API KN ---
+  tool('kn_parcela', 'KN: parcela a číslo LV', 'Číslo LV, způsob ochrany, BPEJ a plomby parcely. Klíč, 1 volání z limitu.',
+    { parcela_id: id(PARCELA_ID) }, ({ parcela_id }) => kn(`/Parcely/${parcela_id}`));
+
+  tool('kn_stavba', 'KN: stavba a číslo LV', 'Číslo LV, jednotky, parcely a plomby stavby. Klíč, 1 volání z limitu.',
+    { adresni_misto_kod: kod(999999999, 'Kód z najdi_adresu') },
+    ({ adresni_misto_kod }) => kn(`/Stavby/AdresniMisto/${adresni_misto_kod}`));
+
+  tool('kn_jednotka', 'KN: byt nebo nebytový prostor', 'Číslo LV, podíl na společných částech a plomby. Klíč, 1 volání z limitu.',
+    { jednotka_id: id('Id z pole jednotky v kn_stavba') }, ({ jednotka_id }) => kn(`/Jednotky/${jednotka_id}`));
+
+  tool('kn_rizeni', 'KN: stav řízení', 'Stav řízení, např. V-1234/2026-101. Klíč, 1 volání z limitu.',
+    {
+      typ: z.enum(['V', 'Z', 'PGP', 'PD', 'ZPV']).describe('V = vklad, Z = záznam, PGP = potvrzení geometrického plánu'),
+      cislo: kod(99999999, 'Pořadové číslo'), rok: z.number().int().min(2003).max(2099),
+      pracoviste: kod(999, 'Kód pracoviště, číslo za pomlčkou na konci spisové značky'),
+    },
+    ({ typ, cislo, rok, pracoviste }) => kn('/Rizeni/Vyhledani', { TypRizeni: typ, Cislo: cislo, Rok: rok, KodPracoviste: pracoviste }));
+
+  tool('kn_limit', 'KN: zbývající limit', 'Počet použitých volání, limit a platnost klíče.', {},
+    () => kn('/AplikacniSluzby/StavUctu', {}, { cached: false }));
+
+  return server;
+}
