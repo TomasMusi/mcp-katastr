@@ -39,8 +39,8 @@ Vlastníky zjistíš sám: server u každé parcely vrací odkaz do Nahlížení
 Úplný výpis z LV i se zástavami a břemeny prodává ČÚZK v dálkovém přístupu za
 [100 Kč](https://cuzk.gov.cz/Katastr-nemovitosti/Poplatky/Uctovani-vystupu-z-KN-poskytovanych-DP-A-WSDP.aspx).
 
-**Stav:** nástroje bez klíče jsou vyzkoušené proti živým službám. Nástroje `kn_*` odpovídají oficiální specifikaci
-a prošly testy na zkušebních datech, se skutečným klíčem ale zatím vyzkoušené nejsou.
+**Stav:** nástroje bez klíče jsou vyzkoušené proti živým službám. Nástroje `kn_*` odpovídají oficiální specifikaci,
+se skutečným klíčem ale zatím vyzkoušené nejsou.
 
 ## Instalace
 
@@ -52,11 +52,8 @@ Ve složce projektu spusť:
 npm install
 ```
 
-Pak ověř, že server funguje. Test volá jen veřejné služby ČÚZK a na konci vypíše `VŠE OK`:
-
-```powershell
-npm run test:live
-```
+Pak server [připoj ke Claude](#připojení-ke-claude) a zeptej se třeba: „Na jaké parcele stojí Václavské náměstí 55 v Praze?“
+Má vyjít parcela 6 v k. ú. Nové Město.
 
 ## Připojení ke Claude
 
@@ -195,7 +192,7 @@ U ulic a obcí jsou oba kódy `null`, protože nejde o konkrétní adresu.
 
 #### `najdi_katastralni_uzemi`
 
-Najde kód katastrálního území podle začátku názvu. Tady diakritika záleží, velikost písmen ne.
+Najde kód katastrálního území podle začátku názvu. Nevadí chybějící diakritika ani velikost písmen.
 
 | Parametr | Povinný | Popis |
 |---|---|---|
@@ -209,10 +206,10 @@ Vrací `ku_kod`, `nazev`, `obec` a `digitalni_mapa`. Stejný název mívá víc 
 | Parametr | Povinný | Popis |
 |---|---|---|
 | `ku_kod` | ano | kód katastrálního území |
-| `cislo` | ano | `123`, `123/4` nebo `st. 123/4` |
+| `cislo` | ano | `123`, `123/4` nebo `st. 123/4`, funguje i `parc. č. 123/4` |
 
 **Pozor:** „5“ a „st. 5“ jsou dvě různé parcely. Když zadané číslo neexistuje, ale v druhé řadě ano, server ji vrátí
-s polem `upozorneni`.
+s polem `upozorneni`. Když neexistuje v žádné, vrátí v `podobna_cisla` parcely se stejným základem, třeba k „14“ nabídne „14/1“.
 
 #### `parcela_v_bode`
 
@@ -319,10 +316,12 @@ Jinam server nic neposílá. Tvoje dotazy a odpovědi ale vidí Claude, protože
 | `Chybí CUZK_API_KEY` | Nástroj potřebuje [klíč](#klíč-k-api-kn). Ostatní nástroje fungují i bez něj. |
 | `API KN odmítlo klíč` | Klíč je špatně opsaný nebo vypršel. Vygeneruj nový. |
 | `Denní limit API KN je vyčerpaný` | Počkej na nové období. Nástroje bez `kn_` fungují dál. |
+| `CUZK_API_KEY obsahuje nepovolené znaky` | Klíč je špatně zkopírovaný, vlož ho znovu celý. |
+| `… vrátilo nečitelnou odpověď` | ČÚZK má nejspíš odstávku, zkus to později. |
 | `Server … neodpovídá` | Výpadek ČÚZK nebo internetu, zkus to později. U veřejných služeb to server sám zkouší dvakrát. |
 | `Číslu parcely … nerozumím` | Použij tvar `123`, `123/4` nebo `st. 123/4`. |
 | `Parcela nemá v RÚIAN hranice` | Území nemá úplnou digitální mapu. `najdi_parcelu` a `detail_parcely` fungují i tam. |
-| Katastrální území se nenašlo | Zkontroluj diakritiku a zadej začátek názvu. |
+| Katastrální území se nenašlo | Zkontroluj překlepy a zadej začátek názvu, ne jeho prostřední část. |
 | Našla se adresa v jiném městě | Přidej do dotazu obec nebo PSČ. |
 
 Když server spustíš ručně přes `node src/index.js`, nic nevypíše a čeká. To je v pořádku, mluví jen s klientem MCP.
@@ -330,8 +329,7 @@ Ukončíš ho Ctrl+C.
 
 ## Pro vývojáře
 
-Čistý JavaScript bez sestavování. Závislosti jsou `@modelcontextprotocol/server` a `zod`, pro testy navíc
-`@modelcontextprotocol/client`.
+Čistý JavaScript bez sestavování. Závislosti jsou `@modelcontextprotocol/server` a `zod`.
 
 ```text
 src/index.js     spuštění přes stdio
@@ -340,21 +338,7 @@ src/ruian.js     dotazy do RÚIAN a mapa
 src/apikn.js     klient REST API KN
 src/http.js      časový limit, opakování, chyby
 src/cache.js     omezená paměť na výsledky
-test/            testy
 ```
-
-### Testy
-
-```powershell
-npm test
-```
-
-```powershell
-npm run test:live
-```
-
-První běží offline na zkušebních datech. Druhý spustí skutečný server, volá živé služby a uloží výřez mapy do `mapa.png`.
-Bez nastaveného `CUZK_API_KEY` navíc ověří, že nástroj `kn_parcela` srozumitelně ohlásí chybějící klíč.
 
 ### Na co myslet při úpravách
 

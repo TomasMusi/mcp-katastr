@@ -1,6 +1,6 @@
 // Klient veřejné služby RÚIAN (ArcGIS REST) – bez registrace a bez klíče.
 import { Cache } from './cache.js';
-import { fetchRetry, ToolError } from './http.js';
+import { fetchRetry, readJson, ToolError } from './http.js';
 
 const BASE = 'https://ags.cuzk.gov.cz/arcgis/rest/services/RUIAN';
 const MAPSERVER = `${BASE}/Prohlizeci_sluzba_nad_daty_RUIAN/MapServer`;
@@ -27,13 +27,12 @@ export const UZEMNI_VRSTVY = {
 };
 
 export const sqlText = (s) => `'${String(s).replaceAll("'", "''")}'`;
-// % a _ jsou v LIKE zástupné znaky; v názvech nedávají smysl, proto pryč.
-const sqlPrefix = (s) => sqlText(`${s.replace(/[%_]/g, '')}%`);
+const bezDiakritiky = (s) => s.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
 
 async function call(url, params) {
   // POST: polygon jako parametr by se do URL nemusel vejít.
   const res = await fetchRetry(url, { method: 'POST', body: new URLSearchParams({ f: 'json', ...params }) });
-  const data = await res.json();
+  const data = await readJson(res, 'RÚIAN');
   // ArcGIS hlásí chyby v těle odpovědi se stavem 200.
   if (data.error) throw new ToolError(`RÚIAN odmítl dotaz: ${data.error.message} (${data.error.code})`);
   return data;
@@ -44,10 +43,10 @@ async function query(layer, params) {
   return data.features ?? [];
 }
 
-/** "st. 12/3", "12/3", "12" -> { stavebni, kmen, poddeleni } */
+/** "st. 12/3", "parc. č. 12/3", "12" -> { stavebni, kmen, poddeleni } */
 export function parseCislo(text) {
-  const m = /^\s*(st\.?\s*)?(\d{1,5})(?:\s*\/\s*(\d{1,3}))?\s*$/i.exec(text);
-  if (!m) throw new ToolError(`Číslu parcely „${text}“ nerozumím. Použij tvar 123, 123/4 nebo st. 123/4.`);
+  const m = /^\s*(?:(?:p|parc|parcela)\.?\s*)?(?:č\.?\s*)?(st\.?\s*)?(\d{1,5})(?:\s*\/\s*(\d{1,3}))?\s*$/i.exec(text);
+  if (!m || Number(m[2]) === 0 || (m[3] && Number(m[3]) === 0)) throw new ToolError(`Číslu parcely „${text}“ nerozumím. Použij tvar 123, 123/4 nebo st. 123/4.`);
   return { stavebni: Boolean(m[1]), kmen: Number(m[2]), poddeleni: m[3] ? Number(m[3]) : null };
 }
 
@@ -80,7 +79,10 @@ function formatStavba(a) {
 }
 
 export async function najdiAdresu(dotaz, limit) {
-  const data = await call(GEOCODER, { SingleLine: dotaz.slice(0, 100), outSR: '4326', maxLocations: String(limit), outFields: '*' });
+  // Geokodér na apostrofu a dalších zvláštních znacích spadne, adresy je nepotřebují.
+  const text = dotaz.replace(/[^\p{L}\p{N}.,/-]+/gu, ' ').trim();
+  if (!/[\p{L}\p{N}]/u.test(text)) throw new ToolError('Zadej adresu, ulici nebo obec.');
+  const data = await call(GEOCODER, { SingleLine: text, outSR: '4326', maxLocations: String(limit), outFields: '*' });
   const kandidati = data.candidates ?? [];
   // Tabulka adres nemá index na text ani kód (O(n) přes celou ČR), na polohu ano. Proto hledáme v místě kandidáta.
   const kody = await Promise.all(kandidati.map(async (c) => {
@@ -106,10 +108,20 @@ export async function najdiAdresu(dotaz, limit) {
 }
 
 export async function najdiKu(nazev, limit) {
-  const rows = await query(L.ku, {
-    where: `UPPER(nazev) LIKE UPPER(${sqlPrefix(nazev)})`, outFields: 'kod,nazev,obec,existujedigitalnimapa',
-    orderByFields: 'nazev', resultRecordCount: String(limit),
+  // % a _ jsou v LIKE zástupné znaky, v názvech nedávají smysl.
+  const zacatek = nazev.replace(/[%_]/g, '').trim();
+  if (!zacatek) throw new ToolError('Zadej začátek názvu katastrálního území.');
+  const hledej = (vzor, dalsi) => query(L.ku, {
+    where: `UPPER(nazev) LIKE UPPER(${sqlText(`${vzor}%`)})`, outFields: 'kod,nazev,obec,existujedigitalnimapa',
+    orderByFields: 'nazev', ...dalsi,
   });
+  let rows = await hledej(zacatek, { resultRecordCount: String(limit) });
+  if (!rows.length) {
+    // Možná chybí diakritika: písmena, která ji mohou mít, nahradíme zástupným znakem a výsledek přesně dofiltrujeme.
+    const cil = bezDiakritiky(zacatek);
+    rows = (await hledej(cil.replace(/[acdeinorstuyz]/g, '_')))
+      .filter((r) => bezDiakritiky(r.attributes.nazev).startsWith(cil)).slice(0, limit);
+  }
   if (!rows.length) return [];
   const obce = await query(L.obec, { where: `kod IN (${[...new Set(rows.map((r) => r.attributes.obec))].join(',')})`, outFields: 'kod,nazev' });
   const jmena = new Map(obce.map((o) => [o.attributes.kod, o.attributes.nazev]));
@@ -134,7 +146,17 @@ export async function najdiParcelu(ku, cislo) {
   const jine = await query(L.parcelaBod, { where: spolecne, outFields: POLE_PARCELA });
   const presne = jine.filter((r) => r.attributes.druhcislovanikod === (stavebni ? 1 : 2));
   if (presne.length) return { parcely: presne.map((r) => formatParcela(r.attributes)) };
-  if (!jine.length) return { parcely: [] };
+  if (!jine.length) {
+    const podobne = await query(L.parcelaBod, {
+      where: `katastralniuzemi=${ku} AND kmenovecislo=${kmen}`, outFields: POLE_PARCELA,
+      orderByFields: 'poddelenicisla', resultRecordCount: '20',
+    });
+    return {
+      parcely: [],
+      upozorneni: `Parcela „${cislo}“ v k. ú. ${ku} neexistuje. Zkontroluj číslo i kód katastrálního území.`,
+      podobna_cisla: podobne.map((r) => formatParcela(r.attributes).cislo),
+    };
+  }
   return {
     parcely: jine.map((r) => formatParcela(r.attributes)),
     upozorneni: `Parcela „${cislo}“ neexistuje, ale stejné číslo je ${stavebni ? 'v pozemkové' : 've stavební (st.)'} řadě. Jde o jinou parcelu, ověř si to.`,

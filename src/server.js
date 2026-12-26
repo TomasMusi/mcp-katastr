@@ -4,7 +4,8 @@ import { apiKn } from './apikn.js';
 import { ToolError } from './http.js';
 import * as ruian from './ruian.js';
 
-const id = (popis) => z.string().regex(/^[1-9]\d{0,27}$/, 'Id je číslo zapsané jako text').describe(popis);
+// Modely občas pošlou id jako číslo, proto převod.
+const id = (popis) => z.coerce.string().regex(/^[1-9]\d{0,27}$/, 'Id je číslo zapsané jako text').describe(popis);
 const kod = (max, popis) => z.number().int().min(1).max(max).describe(popis);
 const PARCELA_ID = 'Id parcely z najdi_parcelu, parcela_v_bode nebo najdi_adresu → budova_na_adrese';
 const ZDROJ_RUIAN = '© ČÚZK, RÚIAN';
@@ -40,12 +41,12 @@ export function createServer() {
     ({ dotaz, limit }) => verejne(ruian.najdiAdresu(dotaz, limit).then((vysledky) => ({ vysledky }))));
 
   tool('najdi_katastralni_uzemi', 'Najít katastrální území',
-    'Kód katastrálního území podle začátku názvu (s diakritikou, na velikosti písmen nezáleží). Bez klíče.',
+    'Kód katastrálního území podle začátku názvu (nevadí chybějící diakritika ani velikost písmen). Bez klíče.',
     { nazev: z.string().min(2).max(60), limit: z.number().int().min(1).max(50).default(10) },
     ({ nazev, limit }) => verejne(ruian.najdiKu(nazev, limit).then((vysledky) => ({ vysledky }))));
 
   tool('najdi_parcelu', 'Najít parcelu podle čísla',
-    'Parcela podle kódu k.ú. a čísla: 123, 123/4, stavební st. 123/4. „st. 5“ a „5“ jsou různé parcely. Bez klíče.',
+    'Parcela podle kódu k.ú. a čísla: 123, 123/4, stavební st. 123/4. „st. 5“ a „5“ jsou různé parcely. Když neexistuje, nabídne podobna_cisla. Bez klíče.',
     { ku_kod: kod(999999, 'Šestimístný kód k.ú. z najdi_katastralni_uzemi'), cislo: z.string().max(20) },
     ({ ku_kod, cislo }) => verejne(ruian.najdiParcelu(ku_kod, cislo)));
 
@@ -54,7 +55,10 @@ export function createServer() {
       lon: z.number().min(12).max(19).describe('Zeměpisná délka, v ČR 12–19'),
       lat: z.number().min(48.5).max(51.1).describe('Zeměpisná šířka, v ČR 48,5–51,1'),
     },
-    ({ lon, lat }) => verejne(ruian.parcelaVBode(lon, lat).then((parcely) => ({ parcely }))));
+    ({ lon, lat }) => verejne(ruian.parcelaVBode(lon, lat).then((parcely) => ({
+      parcely,
+      ...(parcely.length ? {} : { upozorneni: 'Bod leží mimo ČR, nebo tu parcela nemá hranice v digitální mapě. Zkus najdi_parcelu podle čísla.' }),
+    }))));
 
   tool('detail_parcely', 'Detail parcely', 'Výměra, druh pozemku a stavby na parcele, volitelně hranice. Bez čísla LV. Bez klíče.',
     { parcela_id: id(PARCELA_ID), hranice: z.boolean().default(false).describe('Přidat lomové body [lon, lat]') },

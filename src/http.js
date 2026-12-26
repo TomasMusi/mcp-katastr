@@ -22,3 +22,12 @@ export async function fetchRetry(url, init = {}) {
     throw new ToolError(`Server ${host} vrátil HTTP ${res.status}.`);
   }
 }
+
+/** Tělo odpovědi jako JSON; při odstávce ČÚZK občas přijde HTML nebo spojení spadne v půlce. */
+export async function readJson(res, sluzba) {
+  try {
+    return await res.json();
+  } catch {
+    throw new ToolError(`${sluzba} vrátilo nečitelnou odpověď, možná má odstávku. Zkus to později.`);
+  }
+}
