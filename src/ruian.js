@@ -19,7 +19,7 @@ const mapy = new Cache(30, PLATNOST); // obrázky mají až 100 kB
 export const clearCache = () => { cache.clear(); mapy.clear(); };
 
 const DRUH_POZEMKU = {
-  2: 'orná půda', 3: 'chmelnice', 4: 'vinice', 5: 'zahrada', 6: 'ovocný sad', 7: 'trvalý travní porost',
+  2: 'orná půda', 3: 'chmelnice', 4: 'vinice', 5: 'zahrada', 6: 'ovocný sad', 7: 'trvalý travní porost', 8: 'trvalý travní porost',
   10: 'lesní pozemek', 11: 'vodní plocha', 13: 'zastavěná plocha a nádvoří', 14: 'ostatní plocha',
 };
 
@@ -52,9 +52,9 @@ async function query(layer, params) {
 
 /** "st. 12/3", "parc. č. 12/3", "12" -> { stavebni, kmen, poddeleni } */
 export function parseCislo(text) {
-  const m = /^\s*(?:(?:p|parc|parcela)\.?\s*)?(?:č\.?\s*)?(st\.?\s*)?(\d{1,5})(?:\s*\/\s*(\d{1,3}))?\s*$/i.exec(text);
-  if (!m || Number(m[2]) === 0 || (m[3] && Number(m[3]) === 0)) throw new ToolError(`Číslu parcely „${text}“ nerozumím. Použij tvar 123, 123/4 nebo st. 123/4.`);
-  return { stavebni: Boolean(m[1]), kmen: Number(m[2]), poddeleni: m[3] ? Number(m[3]) : null };
+  const m = /^\s*(st\.?\s*)?(?:(?:p|parc|parcela)\.?\s*)?(?:č(?:íslo)?\.?\s*)?(st\.?\s*)?(\d{1,5})(?:\s*\/\s*(\d{1,3}))?\s*$/i.exec(text.normalize('NFC'));
+  if (!m || Number(m[3]) === 0 || (m[4] && Number(m[4]) === 0)) throw new ToolError(`Číslu parcely „${text}“ nerozumím. Použij tvar 123, 123/4 nebo st. 123/4.`);
+  return { stavebni: Boolean(m[1] || m[2]), kmen: Number(m[3]), poddeleni: m[4] ? Number(m[4]) : null };
 }
 
 export function formatParcela(a) {
@@ -63,7 +63,7 @@ export function formatParcela(a) {
     cislo: (a.druhcislovanikod === 1 ? 'st. ' : '') + a.cisloparcely,
     ku_kod: a.katastralniuzemi,
     vymera_m2: a.vymeraparcely,
-    druh_pozemku: DRUH_POZEMKU[a.druhpozemkukod] ?? `kód ${a.druhpozemkukod}`,
+    druh_pozemku: DRUH_POZEMKU[a.druhpozemkukod] ?? (a.druhpozemkukod == null ? null : `kód ${a.druhpozemkukod}`),
     zpusob_vyuziti_kod: a.zpusobyvyuzitipozemku ?? null,
     // Vlastníka uvidí člověk po přihlášení; Nahlížení se nesmí číst strojově.
     odkaz_nahlizeni: `https://nahlizenidokn.cuzk.gov.cz/ZobrazObjekt.aspx?typ=parcela&id=${a.id}`,
@@ -87,7 +87,8 @@ function formatStavba(a) {
 
 export async function najdiAdresu(dotaz, limit) {
   // Geokodér na apostrofu a dalších zvláštních znacích spadne, adresy je nepotřebují.
-  const text = dotaz.replace(/[^\p{L}\p{N}.,/-]+/gu, ' ').trim();
+  // NFC: macOS posílá háčky a čárky jako samostatné znaky, ty by se jinak smazaly.
+  const text = dotaz.normalize('NFC').replace(/[^\p{L}\p{N}.,/-]+/gu, ' ').trim();
   if (!/[\p{L}\p{N}]/u.test(text)) throw new ToolError('Zadej adresu, ulici nebo obec.');
   const data = await call(GEOCODER, { SingleLine: text, outSR: '4326', maxLocations: String(limit), outFields: '*' });
   const kandidati = data.candidates ?? [];
@@ -116,7 +117,7 @@ export async function najdiAdresu(dotaz, limit) {
 
 export async function najdiKu(nazev, limit) {
   // % a _ jsou v LIKE zástupné znaky, v názvech nedávají smysl.
-  const zacatek = nazev.replace(/[%_]/g, '').trim();
+  const zacatek = nazev.normalize('NFC').replace(/[%_]/g, '').trim();
   if (!zacatek) throw new ToolError('Zadej začátek názvu katastrálního území.');
   const hledej = (vzor) => query(L.ku, {
     where: `UPPER(nazev) LIKE UPPER(${sqlText(`${vzor}%`)})`, outFields: 'kod,nazev,obec,existujedigitalnimapa', orderByFields: 'nazev',
@@ -235,8 +236,8 @@ export async function uzemniOchrana(id) {
   const entries = await Promise.all(Object.entries(UZEMNI_VRSTVY).map(async ([jmeno, vrstva]) => {
     const rows = await query(vrstva, tvar);
     // U BPEJ je „nazev“ vlastní pětimístný kód bonity a „kod“ jen interní id prvku.
-    if (jmeno === 'bpej') return [jmeno, [...new Set(rows.map((r) => formatBpej(r.attributes.nazev)))]];
-    return [jmeno, rows.map((r) => r.attributes.nazev)];
+    const nazvy = rows.map((r) => (jmeno === 'bpej' ? formatBpej(r.attributes.nazev) : r.attributes.nazev));
+    return [jmeno, [...new Set(nazvy)]];
   }));
   return Object.fromEntries(entries);
 }
@@ -300,7 +301,8 @@ export async function mapaParcely(id, okraj) {
   const png = await mapy.load(url, async () => {
     const res = await fetchRetry(url);
     if (!res.headers.get('content-type')?.startsWith('image/')) throw new ToolError('WMS nevrátila obrázek, zkus to později.');
-    return Buffer.from(await res.arrayBuffer()).toString('base64');
+    const data = await res.arrayBuffer().catch(() => { throw new ToolError('Mapu se nepodařilo stáhnout celou, zkus to znovu.'); });
+    return Buffer.from(data).toString('base64');
   });
   return { png, bbox, upozorneni, cislo: formatParcela(f.attributes).cislo };
 }
@@ -312,7 +314,9 @@ export async function prehled({ adresa, parcela_id: zadaneId, okraj_m: okraj }) 
   let nalezena = null;
   if (adresa) {
     const nalezy = await najdiAdresu(adresa, 5);
-    const adresy = nalezy.filter((a) => a.adresni_misto_kod);
+    let adresy = [...new Map(nalezy.filter((a) => a.adresni_misto_kod).map((a) => [a.adresni_misto_kod, a])).values()];
+    const presna = adresy.filter((a) => bezDiakritiky(a.nazev) === bezDiakritiky(adresa.trim()));
+    if (presna.length === 1) adresy = presna;
     if (adresy.length !== 1) {
       return { data: {
         upozorneni: adresy.length ? 'Adres je víc. Vyber jednu a zavolej znovu s jejím celým názvem.' : 'Přesná adresa se nenašla, upřesni ji.',

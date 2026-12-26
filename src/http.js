@@ -25,9 +25,9 @@ export async function fetchRetry(url, init = {}) {
 
 /** Tělo odpovědi jako JSON; při odstávce ČÚZK občas přijde HTML nebo spojení spadne v půlce. */
 export async function readJson(res, sluzba) {
-  try {
-    return await res.json();
-  } catch {
+  const data = await res.json().catch(() => null);
+  if (data === null || typeof data !== 'object') {
     throw new ToolError(`${sluzba} vrátilo nečitelnou odpověď, možná má odstávku. Zkus to později.`);
   }
+  return data;
 }
