@@ -4,7 +4,7 @@ export class ToolError extends Error {}
 const TIMEOUT_MS = 30_000;
 export const USER_AGENT = 'cuzk-mcp/0.1';
 
-/** fetch s limitem času a jedním opakováním při výpadku sítě nebo chybě 5xx. */
+/** fetch s limitem času a jedním opakováním při výpadku sítě nebo chybě 5xx. Po vypršení času ne, klient MCP by se odpovědi nedočkal. */
 export async function fetchRetry(url, init = {}) {
   const host = new URL(url).host;
   for (let pokus = 0; ; pokus++) {
@@ -14,6 +14,7 @@ export async function fetchRetry(url, init = {}) {
         ...init, headers: { 'User-Agent': USER_AGENT, ...init.headers }, signal: AbortSignal.timeout(TIMEOUT_MS),
       });
     } catch (e) {
+      if (e.name === 'TimeoutError') throw new ToolError(`Server ${host} neodpovídá ani po ${TIMEOUT_MS / 1000} s, zkus to později.`);
       if (pokus < 1) continue;
       throw new ToolError(`Server ${host} neodpovídá (${e.name}).`);
     }

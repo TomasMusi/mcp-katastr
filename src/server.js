@@ -4,9 +4,10 @@ import { apiKn } from './apikn.js';
 import { ToolError } from './http.js';
 import * as ruian from './ruian.js';
 
-// Modely občas pošlou id jako číslo, proto převod.
+// Modely občas pošlou id jako číslo a kód jako text, proto převod.
 const id = (popis) => z.coerce.string().regex(/^[1-9]\d{0,27}$/, 'Id je číslo zapsané jako text').describe(popis);
-const kod = (max, popis) => z.number().int().min(1).max(max).describe(popis);
+const cele = (min, max) => z.preprocess((v) => (typeof v === 'string' && /^\d+$/.test(v) ? Number(v) : v), z.number().int().min(min).max(max));
+const kod = (max, popis) => cele(1, max).describe(popis);
 const PARCELA_ID = 'Id parcely z najdi_parcelu, parcela_v_bode nebo najdi_adresu → budova_na_adrese';
 const ZDROJ_RUIAN = '© ČÚZK, RÚIAN';
 const ZDROJ_KN = 'ČÚZK, REST API KN – informativní údaje, užití jen k účelům § 1 odst. 2 katastrálního zákona';
@@ -66,7 +67,7 @@ export function createServer() {
 
   tool('najdi_parcelu', 'Najít parcelu podle čísla',
     'Parcela podle kódu k.ú. a čísla: 123, 123/4, stavební st. 123/4. „st. 5“ a „5“ jsou různé parcely. Když neexistuje, nabídne podobna_cisla. Bez klíče.',
-    { ku_kod: kod(999999, 'Šestimístný kód k.ú. z najdi_katastralni_uzemi'), cislo: z.string().max(20) },
+    { ku_kod: kod(999999, 'Šestimístný kód k.ú. z najdi_katastralni_uzemi'), cislo: z.coerce.string().max(20).describe('Např. „123/4“ nebo „st. 5“') },
     ({ ku_kod, cislo }) => verejne(ruian.najdiParcelu(ku_kod, cislo)));
 
   tool('parcela_v_bode', 'Parcela na souřadnicích', 'Na které parcele leží bod WGS84. Bez klíče.',
@@ -114,7 +115,7 @@ export function createServer() {
   tool('kn_rizeni', 'KN: stav řízení', 'Stav řízení, např. V-1234/2026-101. Klíč, 1 volání z limitu.',
     {
       typ: z.enum(['V', 'Z', 'PGP', 'PD', 'ZPV']).describe('V = vklad, Z = záznam, PGP = potvrzení geometrického plánu'),
-      cislo: kod(99999999, 'Pořadové číslo'), rok: z.number().int().min(2003).max(2099),
+      cislo: kod(99999999, 'Pořadové číslo'), rok: cele(2003, 2099),
       pracoviste: kod(999, 'Kód pracoviště, číslo za pomlčkou na konci spisové značky'),
     },
     ({ typ, cislo, rok, pracoviste }) => kn('/Rizeni/Vyhledani', { TypRizeni: typ, Cislo: cislo, Rok: rok, KodPracoviste: pracoviste }));

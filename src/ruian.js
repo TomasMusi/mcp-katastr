@@ -125,7 +125,7 @@ export async function najdiKu(nazev, limit) {
   const cil = bezDiakritiky(zacatek);
   // Názvy všech obcí se stáhnou jednou a souběžně, další hledání už na ně nečeká.
   const obce = query(L.obec, { where: '1=1', outFields: 'kod,nazev' });
-  obce.catch(() => {}); // případnou chybu ohlásí až await níže
+  obce.catch(() => {}); // případnou chybu řešíme až níže
   // S diakritikou hledáme přesně. Bez ní („hrabi“) musíme najít Hrabice i Hrabí: písmena, která diakritiku
   // mohou mít, nahradíme zástupným znakem a výsledek dofiltrujeme.
   let nalezene = cil === zacatek.toLowerCase() ? [] : await hledej(zacatek);
@@ -136,11 +136,13 @@ export async function najdiKu(nazev, limit) {
   const presne = (r) => bezDiakritiky(r.attributes.nazev) === cil;
   const rows = [...nalezene.filter(presne), ...nalezene.filter((r) => !presne(r))].slice(0, limit);
   if (!rows.length) return { celkem: 0, vysledky: [] };
-  const jmena = new Map((await obce).map((o) => [o.attributes.kod, o.attributes.nazev]));
+  // Bez názvů obcí je výsledek pořád užitečný, jen to řekneme.
+  const seznam = await obce.catch((e) => { if (e instanceof ToolError) return null; throw e; });
+  const jmena = new Map((seznam ?? []).map((o) => [o.attributes.kod, o.attributes.nazev]));
   const vysledky = rows.map(({ attributes: a }) => ({
     ku_kod: a.kod, nazev: a.nazev, obec: jmena.get(a.obec) ?? null, digitalni_mapa: a.existujedigitalnimapa === '1',
   }));
-  return { celkem: nalezene.length, vysledky };
+  return { celkem: nalezene.length, vysledky, ...(seznam ? {} : { upozorneni: 'Názvy obcí se teď nepodařilo načíst.' }) };
 }
 
 export async function parcelaVBode(lon, lat) {

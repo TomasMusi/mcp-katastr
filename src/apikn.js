@@ -33,7 +33,7 @@ async function volej(url, key) {
       404: 'V katastru nic takového není.',
       429: 'Denní limit API KN je vyčerpaný (500 volání fyzická osoba, 1000 právnická). Nástroje bez kn_ fungují dál.',
     }[res.status] ?? `API KN vrátilo HTTP ${res.status}.`;
-    throw new ToolError(detail ? `${text} ${detail}` : text);
+    throw new ToolError(typeof detail === 'string' && detail ? `${text} ${detail}` : text);
   }
   const body = await readJson(res, 'API KN');
   const chyby = (body.zpravy ?? []).filter((z) => z.typZavaznosti === 'Chyba');
