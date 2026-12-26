@@ -41,7 +41,7 @@ async function posli(url, body) {
   const res = await fetchRetry(url, { method: 'POST', body, headers: { 'Content-Type': 'application/x-www-form-urlencoded' } });
   const data = await readJson(res, 'RÚIAN');
   // ArcGIS hlásí chyby v těle odpovědi se stavem 200.
-  if (data.error) throw new ToolError(`RÚIAN odmítl dotaz: ${data.error.message} (${data.error.code})`);
+  if (data.error) throw new ToolError(`RÚIAN odmítl dotaz: ${data.error.message || 'bez popisu'} (${data.error.code ?? 'bez kódu'})`);
   return data;
 }
 
@@ -52,7 +52,8 @@ async function query(layer, params) {
 
 /** "st. 12/3", "parc. č. 12/3", "12" -> { stavebni, kmen, poddeleni } */
 export function parseCislo(text) {
-  const m = /^\s*(st\.?\s*)?(?:(?:p|parc|parcela)\.?\s*)?(?:č(?:íslo)?\.?\s*)?(st\.?\s*)?(\d{1,5})(?:\s*\/\s*(\d{1,3}))?\s*$/i.exec(text.normalize('NFC'));
+  const t = text.normalize('NFC').replace(/[„“”"']/g, '').trim().replace(/\.$/, '');
+  const m = /^(?:pozemkov[áa]\s+)?(stavebn[íi]\s*|st\.?\s*)?(?:(?:p|parc|parcela|pozemek)\.?\s*)?(?:č(?:íslo)?\.?\s*)?(st\.?\s*)?(\d{1,5})(?:\s*\/\s*(\d{1,3}))?$/i.exec(t);
   if (!m || Number(m[3]) === 0 || (m[4] && Number(m[4]) === 0)) throw new ToolError(`Číslu parcely „${text}“ nerozumím. Použij tvar 123, 123/4 nebo st. 123/4.`);
   return { stavebni: Boolean(m[1] || m[2]), kmen: Number(m[3]), poddeleni: m[4] ? Number(m[4]) : null };
 }
@@ -91,18 +92,59 @@ export function upravAdresu(dotaz) {
   return dotaz.normalize('NFC')
     // Na apostrofu a dalších zvláštních znacích geokodér spadne, adresy je nepotřebují.
     .replace(/[^\p{L}\p{N}.,/-]+/gu, ' ')
+    .replace(/(?<!\p{L})(?:PSČ|CZ)[ .-]*(?=[1-7]\d\d ?\d\d(?!\d))/giu, '') // „PSČ 61400“, „CZ-61400“
     .replace(/(?<![\p{L}\p{N}/])([1-7]\d\d) (\d\d)(?![\p{L}\p{N}/])/gu, '$1$2') // PSČ „614 00“
-    .replace(/(?<!\p{L})č\.? ?p\.? ?(?=\d)/giu, '') // „č. p. 5“
+    .replace(/(?<!\p{L})[čc]\.? ?p\.? ?(?=\d)/giu, '') // „č. p. 5“
+    .replace(/(\d) ([a-z])(?=,| *$)/giu, '$1$2') // „15 a“
+    .replace(/, *okres [^,]+/giu, '')
     .replace(/(^|, ?)(?:ul\.|ulice(?= )) ?/giu, '$1')
     .replace(/[ ,]+(?:Česká republika|Česko|Czech Republic|Czechia|ČR|CZ)[ .]*$/iu, '')
     .trim();
 }
 
+/** Čísla domu z dotazu; bez PSČ, čísla pražského obvodu a dat v názvech ulic („28. října“). */
+export function hledanaCisla(text) {
+  const bez = text.toLowerCase().replace(/(?<!\d)\d{5}(?!\d)/g, ' ').replace(/praha \d{1,2}(?![\d/])/g, ' ').replace(/\d+\./g, ' ');
+  return (bez.match(/\d+[a-z]?(?: ?\/ ?\d+[a-z]?)?(?!\p{L})/gu) ?? []).map((c) => c.split('/').map((x) => x.trim()));
+}
+
+/** "Dlouhá 1306/55a, Praha" -> { ulice: 'Dlouhá', cisla: ['1306', '55a'] } */
+function rozloz(adresa) {
+  const m = /^(.*?) ?(\d+[a-z]?(?:\/\d+[a-z]?)?)$/iu.exec(adresa.split(',')[0]);
+  return m ? { ulice: m[1], cisla: m[2].toLowerCase().split('/') } : { ulice: adresa.split(',')[0], cisla: [] };
+}
+
+/**
+ * Geokodér plete číslo domu s číslem obvodu („Dlouhá 1, Praha 1“) a vrací nejvýš 15 výsledků, takže správný dům
+ * může chybět. Pak ho dohledáme přímo mezi adresami téže ulice; dotaz je omezený polohou, proto je rychlý.
+ */
+async function vyberCislo(kandidati, cisla) {
+  const jeAdresa = (c) => c.attributes?.Type === 'AdresniMisto';
+  const sedi = (nazev) => cisla.some((casti) => casti.every((x) => rozloz(nazev).cisla.includes(x)));
+  const adresy = kandidati.filter(jeAdresa);
+  if (!cisla.length || !adresy.length) return kandidati;
+  if (adresy.some((c) => sedi(c.address))) return kandidati.filter((c) => !jeAdresa(c) || sedi(c.address));
+  const { ulice } = rozloz(adresy[0].address);
+  const obec = (nazev) => nazev.split(',').at(-1).replace(/\d+/g, '').trim();
+  const stejne = adresy.filter((c) => rozloz(c.address).ulice === ulice && obec(c.address) === obec(adresy[0].address));
+  const [x0, y0, x1, y1] = [Math.min(...stejne.map((c) => c.location.x)), Math.min(...stejne.map((c) => c.location.y)),
+    Math.max(...stejne.map((c) => c.location.x)), Math.max(...stejne.map((c) => c.location.y))];
+  const e = 0.01; // asi kilometr
+  const rows = await query(L.adresa, {
+    where: `adresa LIKE ${sqlText(`${ulice} %`)}`, geometry: [x0 - e, y0 - e, x1 + e, y1 + e].join(','), geometryType: 'esriGeometryEnvelope',
+    inSR: '4326', spatialRel: 'esriSpatialRelIntersects', outFields: 'kod,adresa,stavebniobjekt', returnGeometry: 'true', outSR: '4326',
+  });
+  const nalezene = rows.filter((r) => r.geometry && rozloz(r.attributes.adresa).ulice === ulice && sedi(r.attributes.adresa));
+  if (nalezene.length) return nalezene.map((r) => ({ address: r.attributes.adresa, location: r.geometry, attributes: { Type: 'AdresniMisto' } }));
+  return kandidati.map((c) => (jeAdresa(c) ? { ...c, jineCislo: true } : c));
+}
+
 export async function najdiAdresu(dotaz, limit) {
   const text = upravAdresu(dotaz);
   if (!/[\p{L}\p{N}]/u.test(text)) throw new ToolError('Zadej adresu, ulici nebo obec.');
-  const data = await call(GEOCODER, { SingleLine: text, outSR: '4326', maxLocations: String(limit), outFields: '*' });
-  const kandidati = data.candidates ?? [];
+  const data = await call(GEOCODER, { SingleLine: text, outSR: '4326', maxLocations: '15', outFields: '*' });
+  const sPolohou = (data.candidates ?? []).filter((c) => Number.isFinite(c.location?.x) && Number.isFinite(c.location?.y));
+  const kandidati = (await vyberCislo(sPolohou, hledanaCisla(text))).slice(0, limit);
   // Tabulka adres nemá index na text ani kód (O(n) přes celou ČR), na polohu ano. Proto hledáme v místě kandidáta.
   const kody = await Promise.all(kandidati.map(async (c) => {
     if (c.attributes?.Type !== 'AdresniMisto') return null;
@@ -123,30 +165,38 @@ export async function najdiAdresu(dotaz, limit) {
     stavba_ruian_kod: kody[i]?.stavebniobjekt ?? null,
     lon: c.location.x,
     lat: c.location.y,
+    ...(c.jineCislo ? { jine_cislo: true } : {}),
   }));
 }
 
 export async function najdiKu(nazev, limit) {
-  // % a _ jsou v LIKE zástupné znaky, v názvech nedávají smysl.
-  const zacatek = nazev.normalize('NFC').replace(/[%_]/g, '').trim();
-  if (!zacatek) throw new ToolError('Zadej začátek názvu katastrálního území.');
-  const hledej = (vzor) => query(L.ku, {
-    where: `UPPER(nazev) LIKE UPPER(${sqlText(`${vzor}%`)})`, outFields: 'kod,nazev,obec,existujedigitalnimapa', orderByFields: 'nazev',
+  const zadano = nazev.normalize('NFC').trim();
+  const [kod] = /(?<!\d)\d{6}(?!\d)/.exec(zadano) ?? [];
+  const zacatek = zadano
+    .replace(/^(?:k\. ?[úu]\.|k[úu] |katastr[áa]ln[íi] [úu]zem[íi] )/iu, '')
+    .replace(/[([]?(?<!\d)\d{6}(?!\d)[)\]]?/, '')
+    // % a _ jsou v LIKE zástupné znaky, v názvech nedávají smysl.
+    .replace(/[%_]/g, '').trim();
+  if (!zacatek && !kod) throw new ToolError('Zadej začátek názvu katastrálního území.');
+  const dotaz = (where) => query(L.ku, {
+    where, outFields: 'kod,nazev,obec,existujedigitalnimapa', orderByFields: 'nazev',
   });
+  const hledej = (vzor) => dotaz(`UPPER(nazev) LIKE UPPER(${sqlText(`${vzor}%`)})`);
   const cil = bezDiakritiky(zacatek);
   // Názvy všech obcí se stáhnou jednou a souběžně, další hledání už na ně nečeká.
   const obce = query(L.obec, { where: '1=1', outFields: 'kod,nazev' });
   obce.catch(() => {}); // případnou chybu řešíme až níže
   // S diakritikou hledáme přesně. Bez ní („hrabi“) musíme najít Hrabice i Hrabí: písmena, která diakritiku
   // mohou mít, nahradíme zástupným znakem a výsledek dofiltrujeme.
-  let nalezene = cil === zacatek.toLowerCase() ? [] : await hledej(zacatek);
-  if (!nalezene.length) {
+  let nalezene = kod ? await dotaz(`kod=${kod}`) : [];
+  if (!nalezene.length && cil !== zacatek.toLowerCase()) nalezene = await hledej(zacatek);
+  if (!nalezene.length && zacatek) {
     nalezene = (await hledej(cil.replace(/[acdeinorstuyz]/g, '_'))).filter((r) => bezDiakritiky(r.attributes.nazev).startsWith(cil));
   }
   // Území, která se jmenují přesně takto, patří na začátek.
   const presne = (r) => bezDiakritiky(r.attributes.nazev) === cil;
   const rows = [...nalezene.filter(presne), ...nalezene.filter((r) => !presne(r))].slice(0, limit);
-  if (!rows.length) return { celkem: 0, vysledky: [] };
+  if (!rows.length) return { celkem: 0, vysledky: [], upozorneni: 'Nic takového není. Hledá se podle začátku názvu, zkus ho zkrátit. Katastrální území se může jmenovat jinak než obec.' };
   // Bez názvů obcí je výsledek pořád užitečný, jen to řekneme.
   const seznam = await obce.catch((e) => { if (e instanceof ToolError) return null; throw e; });
   const jmena = new Map((seznam ?? []).map((o) => [o.attributes.kod, o.attributes.nazev]));
@@ -344,12 +394,12 @@ export async function prehled({ adresa, parcela_id: zadaneId, okraj_m: okraj }) 
   let nalezena = null;
   if (adresa) {
     const nalezy = await najdiAdresu(adresa, 5);
-    let adresy = [...new Map(nalezy.filter((a) => a.adresni_misto_kod).map((a) => [a.adresni_misto_kod, a])).values()];
+    let adresy = [...new Map(nalezy.filter((a) => a.adresni_misto_kod && !a.jine_cislo).map((a) => [a.adresni_misto_kod, a])).values()];
     const presna = adresy.filter((a) => bezDiakritiky(a.nazev) === bezDiakritiky(adresa.trim()));
     if (presna.length === 1) adresy = presna;
     if (adresy.length !== 1) {
       return { data: {
-        upozorneni: adresy.length ? 'Adres je víc. Vyber jednu a zavolej znovu s jejím celým názvem.' : 'Přesná adresa se nenašla, upřesni ji.',
+        upozorneni: adresy.length ? 'Adres je víc. Vyber jednu a zavolej znovu s jejím celým názvem.' : (nalezy.some((a) => a.jine_cislo) ? 'Dům s tímto číslem se nenašel, tohle jsou jiné domy v okolí.' : 'Přesná adresa se nenašla, upřesni ji.'),
         moznosti: (adresy.length ? adresy : nalezy).map((a) => a.nazev),
       } };
     }

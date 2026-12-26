@@ -204,6 +204,8 @@ Dotaz `vaclavske namesti 55 praha` vrátí:
 
 U ulic a obcí jsou oba kódy `null`, protože nejde o konkrétní adresu.
 
+Když se dům s hledaným číslem nenajde, vrátí jiné domy ve stejné ulici označené `jine_cislo: true`.
+
 #### `najdi_katastralni_uzemi`
 
 Najde kód katastrálního území podle začátku názvu. Nevadí chybějící diakritika ani velikost písmen.

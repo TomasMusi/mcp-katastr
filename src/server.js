@@ -63,18 +63,20 @@ export function createServer() {
     });
 
   tool('najdi_adresu', 'Najít adresu',
-    'Volné hledání adresy, obce nebo ulice (nevadí chybějící diakritika). Vrací kód adresního místa a souřadnice WGS84. Bez klíče.',
+    'Volné hledání adresy, obce nebo ulice (nevadí chybějící diakritika). Vrací kód adresního místa a souřadnice WGS84. jine_cislo: true znamená, že hledaný dům se nenašel a tohle je jiný. Bez klíče.',
     { dotaz: z.string().min(2).max(100).describe('Např. „Václavské náměstí 55, Praha“'), limit: vychozi(z.number().int().min(1).max(20), 5) },
-    ({ dotaz, limit }) => verejne(ruian.najdiAdresu(dotaz, limit).then((vysledky) => ({ vysledky }))));
+    ({ dotaz, limit }) => verejne(ruian.najdiAdresu(dotaz, limit).then((vysledky) => ({
+      vysledky, ...(vysledky.length ? {} : { upozorneni: 'Adresa se nenašla. Zkus ji zkrátit na ulici, číslo a obec, nebo vynechat číslo.' }),
+    }))));
 
   tool('najdi_katastralni_uzemi', 'Najít katastrální území',
-    'Kód katastrálního území podle začátku názvu (nevadí chybějící diakritika ani velikost písmen). Pole celkem říká, kolik jich vyhovuje. Bez klíče.',
+    'Kód katastrálního území podle začátku názvu, nebo název podle kódu (nevadí chybějící diakritika ani velikost písmen). Pole celkem říká, kolik jich vyhovuje. Bez klíče.',
     { nazev: z.string().min(2).max(60), limit: vychozi(z.number().int().min(1).max(50), 10) },
     ({ nazev, limit }) => verejne(ruian.najdiKu(nazev, limit)));
 
   tool('najdi_parcelu', 'Najít parcelu podle čísla',
     'Parcela podle kódu k.ú. a čísla: 123, 123/4, stavební st. 123/4. „st. 5“ a „5“ jsou různé parcely. Když neexistuje, nabídne podobna_cisla. Bez klíče.',
-    { ku_kod: kod(999999, 'Šestimístný kód k.ú. z najdi_katastralni_uzemi'), cislo: z.coerce.string().max(20).describe('Např. „123/4“ nebo „st. 5“') },
+    { ku_kod: kod(999999, 'Šestimístný kód k.ú. z najdi_katastralni_uzemi'), cislo: z.coerce.string().max(40).describe('Např. „123/4“ nebo „st. 5“') },
     ({ ku_kod, cislo }) => verejne(ruian.najdiParcelu(ku_kod, cislo)));
 
   tool('parcela_v_bode', 'Parcela na souřadnicích', 'Na které parcele leží bod WGS84. Bez klíče.',
