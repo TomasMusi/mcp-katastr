@@ -41,9 +41,9 @@ export function createServer() {
     ({ dotaz, limit }) => verejne(ruian.najdiAdresu(dotaz, limit).then((vysledky) => ({ vysledky }))));
 
   tool('najdi_katastralni_uzemi', 'Najít katastrální území',
-    'Kód katastrálního území podle začátku názvu (nevadí chybějící diakritika ani velikost písmen). Bez klíče.',
+    'Kód katastrálního území podle začátku názvu (nevadí chybějící diakritika ani velikost písmen). Pole celkem říká, kolik jich vyhovuje. Bez klíče.',
     { nazev: z.string().min(2).max(60), limit: z.number().int().min(1).max(50).default(10) },
-    ({ nazev, limit }) => verejne(ruian.najdiKu(nazev, limit).then((vysledky) => ({ vysledky }))));
+    ({ nazev, limit }) => verejne(ruian.najdiKu(nazev, limit)));
 
   tool('najdi_parcelu', 'Najít parcelu podle čísla',
     'Parcela podle kódu k.ú. a čísla: 123, 123/4, stavební st. 123/4. „st. 5“ a „5“ jsou různé parcely. Když neexistuje, nabídne podobna_cisla. Bez klíče.',

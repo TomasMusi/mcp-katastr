@@ -111,23 +111,26 @@ export async function najdiKu(nazev, limit) {
   // % a _ jsou v LIKE zástupné znaky, v názvech nedávají smysl.
   const zacatek = nazev.replace(/[%_]/g, '').trim();
   if (!zacatek) throw new ToolError('Zadej začátek názvu katastrálního území.');
-  const hledej = (vzor, dalsi) => query(L.ku, {
-    where: `UPPER(nazev) LIKE UPPER(${sqlText(`${vzor}%`)})`, outFields: 'kod,nazev,obec,existujedigitalnimapa',
-    orderByFields: 'nazev', ...dalsi,
+  const hledej = (vzor) => query(L.ku, {
+    where: `UPPER(nazev) LIKE UPPER(${sqlText(`${vzor}%`)})`, outFields: 'kod,nazev,obec,existujedigitalnimapa', orderByFields: 'nazev',
   });
-  let rows = await hledej(zacatek, { resultRecordCount: String(limit) });
-  if (!rows.length) {
-    // Možná chybí diakritika: písmena, která ji mohou mít, nahradíme zástupným znakem a výsledek přesně dofiltrujeme.
-    const cil = bezDiakritiky(zacatek);
-    rows = (await hledej(cil.replace(/[acdeinorstuyz]/g, '_')))
-      .filter((r) => bezDiakritiky(r.attributes.nazev).startsWith(cil)).slice(0, limit);
+  const cil = bezDiakritiky(zacatek);
+  // S diakritikou hledáme přesně. Bez ní („hrabi“) musíme najít Hrabice i Hrabí: písmena, která diakritiku
+  // mohou mít, nahradíme zástupným znakem a výsledek dofiltrujeme.
+  let nalezene = cil === zacatek.toLowerCase() ? [] : await hledej(zacatek);
+  if (!nalezene.length) {
+    nalezene = (await hledej(cil.replace(/[acdeinorstuyz]/g, '_'))).filter((r) => bezDiakritiky(r.attributes.nazev).startsWith(cil));
   }
-  if (!rows.length) return [];
+  // Území, která se jmenují přesně takto, patří na začátek.
+  const presne = (r) => bezDiakritiky(r.attributes.nazev) === cil;
+  const rows = [...nalezene.filter(presne), ...nalezene.filter((r) => !presne(r))].slice(0, limit);
+  if (!rows.length) return { celkem: 0, vysledky: [] };
   const obce = await query(L.obec, { where: `kod IN (${[...new Set(rows.map((r) => r.attributes.obec))].join(',')})`, outFields: 'kod,nazev' });
   const jmena = new Map(obce.map((o) => [o.attributes.kod, o.attributes.nazev]));
-  return rows.map(({ attributes: a }) => ({
+  const vysledky = rows.map(({ attributes: a }) => ({
     ku_kod: a.kod, nazev: a.nazev, obec: jmena.get(a.obec) ?? null, digitalni_mapa: a.existujedigitalnimapa === '1',
   }));
+  return { celkem: nalezene.length, vysledky };
 }
 
 export async function parcelaVBode(lon, lat) {

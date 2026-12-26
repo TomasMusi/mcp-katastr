@@ -199,7 +199,8 @@ Najde kód katastrálního území podle začátku názvu. Nevadí chybějící 
 | `nazev` | ano | začátek názvu, 2–60 znaků |
 | `limit` | ne | 1–50, výchozí 10 |
 
-Vrací `ku_kod`, `nazev`, `obec` a `digitalni_mapa`. Stejný název mívá víc území, rozhoduje obec.
+Vrací `ku_kod`, `nazev`, `obec` a `digitalni_mapa`, přesné shody první. Pole `celkem` říká, kolik území vyhovuje,
+i když se jich kvůli `limit` vypíše méně. Stejný název mívá víc území, rozhoduje obec.
 
 #### `najdi_parcelu`
 
